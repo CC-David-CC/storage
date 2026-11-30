@@ -8,6 +8,7 @@ import sqlite3
 import uuid
 
 import psycopg
+from psycopg import sql
 
 # The SQLite tables and their PostgreSQL reconstruction expose exactly these fields.
 SOURCES = (
@@ -37,7 +38,16 @@ def import_admission(root, database, *, activate=False):
             raise ValueError('Expected a compatible stopped gateway')
         epoch, = local.execute('SELECT epoch FROM tree_authority').fetchone()
         db = stack.enter_context(psycopg.connect(dbname=database))
-        db.execute('SET LOCAL ROLE webos_schema_owner')
+        # Qualification and live databases each have their own Files migration
+        # owner. Use that role for the import just as it is used for the DDL.
+        owner = db.execute("""
+            SELECT r.rolname FROM pg_catalog.pg_namespace n
+              JOIN pg_catalog.pg_roles r ON r.oid=n.nspowner
+             WHERE n.nspname='webos_files' AND NOT r.rolsuper AND NOT r.rolbypassrls
+        """).fetchone()
+        if owner is None:
+            raise ValueError('Expected a Files schema with a restricted migration owner')
+        db.execute(sql.SQL('SET LOCAL ROLE {}').format(sql.Identifier(owner[0])))
         db.execute('SET LOCAL search_path=pg_catalog')
         db.execute('LOCK TABLE webos_files.admission_checkpoint,webos_files.gateway_challenge,webos_files.spent_grant,webos_files.transfer_day,webos_files.transfer_usage,webos_files.active_transfer IN EXCLUSIVE MODE')
         if db.execute('SELECT v.instance_id::text,t.epoch::text FROM webos_files.volume v JOIN webos_files.tree_authority t USING(singleton)').fetchall()!=[(marker['instanceId'],epoch)]:
