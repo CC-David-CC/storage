@@ -86,3 +86,13 @@ was removed by its original cleanup before continuing.
 The SQLite compatibility path includes the existing hosted Files cleanup from
 Storage commit `51dc679f00086c1e9e2900442812d49e050ef18e`. The versioned
 gateway creates the SQLite retirement relation only on a version 1 volume.
+
+### Designated-account application previews
+
+Migration 020 records one fact per application and immutable subject. The pair
+is the candidate key. Membership in a business, access to a project and approval
+of a lease are independent facts. A grant for one subject and app implies no
+other pairs. Migration 021 lets the signed gateway check that pair for its
+current key-bound registered session. Only the operator manages enrollment.
+Run `tests/postgres_app_previews.psql` with `files_role` set to the actual
+restricted gateway role to exercise per-app isolation, withdrawal and logout.

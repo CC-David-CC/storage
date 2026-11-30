@@ -1,0 +1,3 @@
+BEGIN;
+GRANT EXECUTE ON FUNCTION webos_files.preview_available(text) TO :"files_role";
+COMMIT;

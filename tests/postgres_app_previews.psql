@@ -1,0 +1,50 @@
+-- All synthetic accounts and grants created by this check roll back together.
+BEGIN;
+SELECT set_config('webos_files.tree_epoch',epoch::text,true) FROM webos_files.tree_authority \g /dev/null
+SELECT set_config('webos_files.admission_epoch',epoch::text,true) FROM webos_files.admission_authority \g /dev/null
+SELECT 'user:'||gen_random_uuid() AS first, 'user:'||gen_random_uuid() AS second,
+       gen_random_uuid() AS sid1, gen_random_uuid() AS sid2 \gset
+INSERT INTO webos_identity.account(subject,username,password_hash,created)
+SELECT who,'qa'||left(replace(substr(who,6),'-',''),24),'synthetic-unusable-hash',0
+  FROM (VALUES (:'first'),(:'second')) AS s(who);
+INSERT INTO webos_identity.registered_session(token_digest,sid,subject,account_generation,deadline,key_x,key_y)
+SELECT replace(sid,'-','')||repeat('x',11),sid::uuid,who,0,
+       extract(epoch FROM clock_timestamp())::bigint+300,repeat('a',43),repeat('b',43)
+  FROM (VALUES (:'first',:'sid1'),(:'second',:'sid2')) AS s(who,sid);
+INSERT INTO webos_files.app_preview VALUES ('contracts',:'first'),('records',:'second');
+CREATE FUNCTION pg_temp.require(result boolean,label text) RETURNS void LANGUAGE plpgsql AS $$
+BEGIN
+    IF result IS DISTINCT FROM true THEN RAISE EXCEPTION 'Failed: %',label; END IF;
+END $$;
+CREATE FUNCTION pg_temp.expect_denial() RETURNS void LANGUAGE plpgsql AS $$
+BEGIN
+    PERFORM webos_files.preview_available('contracts');
+    RAISE EXCEPTION 'Invalid session reached the enrollment check';
+EXCEPTION WHEN insufficient_privilege THEN NULL;
+END $$;
+SET LOCAL ROLE :"files_role";
+SELECT pg_temp.require(row_security_active('webos_files.app_preview') AND
+    NOT has_any_column_privilege(current_user,'webos_files.app_preview','SELECT,INSERT,UPDATE') AND
+    NOT has_table_privilege(current_user,'webos_files.app_preview','DELETE,TRUNCATE'), 'restricted runtime');
+SELECT set_config('webos_files.subject',:'first',true),set_config('webos_files.session',:'sid1',true),
+       set_config('webos_files.key_x',repeat('a',43),true),set_config('webos_files.key_y',repeat('b',43),true) \g /dev/null
+SELECT pg_temp.require(webos_files.preview_available('contracts') AND
+    NOT webos_files.preview_available('records'), 'first account only sees its own grant');
+SELECT set_config('webos_files.subject',:'second',true),set_config('webos_files.session',:'sid2',true) \g /dev/null
+SELECT pg_temp.require(webos_files.preview_available('records') AND
+    NOT webos_files.preview_available('contracts'), 'second account only sees its own grant');
+SELECT set_config('webos_files.key_y',repeat('c',43),true) \g /dev/null
+SELECT pg_temp.expect_denial();
+SELECT set_config('webos_files.key_y',repeat('b',43),true),set_config('webos_files.subject',:'first',true) \g /dev/null
+SELECT pg_temp.expect_denial();
+SELECT set_config('webos_files.session',:'sid1',true) \g /dev/null
+RESET ROLE;
+DELETE FROM webos_files.app_preview WHERE subject=:'first';
+SET LOCAL ROLE :"files_role";
+SELECT pg_temp.require(NOT webos_files.preview_available('contracts'), 'withdrawn app access');
+RESET ROLE;
+DELETE FROM webos_identity.registered_session WHERE sid=:'sid1';
+SET LOCAL ROLE :"files_role";
+SELECT pg_temp.expect_denial();
+ROLLBACK;
+\echo Preview enrollment, app and subject isolation, key binding, withdrawal, and logout passed
