@@ -1,0 +1,22 @@
+-- Run after migration 022 in a disposable database with psql -v files_role=...
+-- The service must enter through the owning application's scoped operations.
+BEGIN;
+SET LOCAL ROLE :"files_role";
+DO $$
+DECLARE n integer; r record;
+BEGIN
+    IF (SELECT rolsuper OR rolbypassrls FROM pg_roles WHERE rolname=current_user) OR
+        has_schema_privilege(current_user,'webos_exchange','USAGE') THEN RAISE EXCEPTION 'Unrestricted service role'; END IF;
+    SELECT count(*) INTO n FROM pg_class c WHERE relnamespace='webos_exchange'::regnamespace AND relkind='r' AND relrowsecurity;
+    IF n<>6 THEN RAISE EXCEPTION 'Expected six protected exchange relations'; END IF;
+    FOR r IN SELECT oid FROM pg_proc WHERE pronamespace='webos_exchange'::regnamespace LOOP
+        IF has_function_privilege(current_user,r.oid,'EXECUTE') THEN RAISE EXCEPTION 'Runtime can call internal delivery function'; END IF;
+    END LOOP;
+    BEGIN
+        PERFORM webos_exchange.receipt(gen_random_uuid());
+        RAISE EXCEPTION 'Unscoped receipt access';
+    EXCEPTION WHEN insufficient_privilege THEN NULL; END;
+    RAISE NOTICE 'Scoped runtime has no direct exchange, payload or receipt access';
+END;
+$$;
+ROLLBACK;
