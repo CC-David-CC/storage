@@ -1,0 +1,6 @@
+BEGIN;
+GRANT SELECT ON webos_files.admission_authority,webos_files.admission_limits TO :"files_role";
+GRANT EXECUTE ON FUNCTION webos_files.start_empty_admission(uuid,uuid),webos_files.issue_challenge(text,text,text),
+ webos_files.spend_grant(text,text,text,bigint,bigint),webos_files.begin_transfer(text,bigint,bigint),
+ webos_files.extend_transfer(text,bigint),webos_files.finish_transfer(text) TO :"files_role";
+COMMIT;

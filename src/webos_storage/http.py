@@ -83,8 +83,8 @@ async def finish_transfer(quotas,transfer):
 
 
 class FileGateway:
-    def __init__(self, store, issuer_policy, *, base_path='', quotas=None, pacer=None, seconds_per_use=900, idle_seconds=5, upload_idle_seconds=60, max_requests_per_minute=256, max_waiters=128, queue_seconds=5):
-        self.store=store;self.gate=Gatekeeper(store,issuer_policy,base_path=base_path,clock=store.clock)
+    def __init__(self, store, issuer_policy, *, base_path='', quotas=None, gatekeeper_type=Gatekeeper, pacer=None, seconds_per_use=900, idle_seconds=5, upload_idle_seconds=60, max_requests_per_minute=256, max_waiters=128, queue_seconds=5):
+        self.store=store;self.gate=gatekeeper_type(store,issuer_policy,base_path=base_path,clock=store.clock)
         self.host=urlsplit(self.gate.origin).netloc;self.quotas=quotas or Quotas(store);self.pacer=pacer or Pacer()
         if type(seconds_per_use) is not int or not 1<=seconds_per_use<=900 or not 0<idle_seconds<=10 or not 0<upload_idle_seconds<=120:
             raise ValueError('Bounded transfer lifetime and idle timeout required')

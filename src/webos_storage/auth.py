@@ -90,11 +90,16 @@ class Gatekeeper:
             if not isinstance(kid, str) or not 1 <= len(kid) <= 128 or kid in self.keys:
                 raise ValueError('Unique trusted key IDs required')
             self.keys[kid] = jose.public_jwk(jose.load_public(item['jwk']))
+        self._check_store()
+
+    def _check_store(self):
         with self.store.lock(), self.store.db() as db:
             check_schema(db)
 
     def challenge(self, key, request_sha):
-        thumb = jose.thumbprint(key);digest(request_sha)
+        return self._issue(jose.thumbprint(key),digest(request_sha))
+
+    def _issue(self, thumb, request_sha):
         with self.store.lock(), self.store.db() as db:
             now = int(self.clock());db.execute('BEGIN IMMEDIATE')
             db.execute('DELETE FROM gateway_challenges WHERE expires<=?', (now,))

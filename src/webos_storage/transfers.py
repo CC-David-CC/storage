@@ -50,7 +50,10 @@ class Quotas:
         self.daily=integer(daily_bytes,1,1<<40);self.shared=integer(shared_daily_bytes,self.daily,1<<40)
         self.per_use=integer(bytes_per_use,1,1<<30);self.concurrent=integer(concurrent_uses,1,8)
         self.shared_concurrent=integer(shared_concurrent_uses,self.concurrent,32)
-        with store.lock(),store.db() as db:check_schema(db)
+        self._check_store()
+
+    def _check_store(self):
+        with self.store.lock(),self.store.db() as db:check_schema(db)
 
     def _reserve(self, db, subject, day, amount):
         integer(amount,0,self.per_use)
