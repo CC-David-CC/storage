@@ -231,16 +231,20 @@ class PostgresTreeStore(PostgresHomeStore):
             db.execute('SELECT webos_files.make_directory(%s::text[])',(list(parts(path)),))
 
     def delete(self, principal, path, *, previous_sha256=None, previous_revision=None):
-        with self.mutation(principal) as db:
-            if previous_revision is not None:
-                db.execute("SELECT webos_files.require_revision(%s,%s,'delete')",(list(parts(path)),previous_revision))
-            db.execute('SELECT webos_files.change_location(%s,%s,NULL)',(list(parts(path)),previous_sha256))
+        self._change_location(principal, path, None, previous_sha256, previous_revision)
 
     def rename(self, principal, source, destination, *, previous_sha256=None, previous_revision=None):
         if not isinstance(previous_sha256,str) or not re.fullmatch('[0-9a-f]{64}',previous_sha256):
             raise Conflict('Exact previous file revision required')
+        self._change_location(principal, source, list(parts(destination)), previous_sha256, previous_revision)
+
+    def _change_location(self, principal, path, destination, digest, revision):
+        names = list(parts(path))
         with self.mutation(principal) as db:
-            if previous_revision is not None:
-                db.execute("SELECT webos_files.require_revision(%s,%s,'rename')",(list(parts(source)),previous_revision))
-            db.execute('SELECT webos_files.change_location(%s,%s,%s)',
-                       (list(parts(source)),previous_sha256,list(parts(destination))))
+            if self.versioned_writes:
+                db.execute('SELECT webos_files.change_location(%s,%s,%s,%s)', (names,digest,destination,revision))
+            else:
+                if revision is not None:
+                    op = 'delete' if destination is None else 'rename'
+                    db.execute('SELECT webos_files.require_revision(%s,%s,%s)', (names,revision,op))
+                db.execute('SELECT webos_files.change_location(%s,%s,%s)', (names,digest,destination))
