@@ -98,13 +98,20 @@ def activate(root, database):
                 epoch = (uuid.uuid4(),)
                 db.execute('INSERT INTO webos_files.tree_authority VALUES(true,%s)',epoch)
             db.execute('CREATE TEMP TABLE file_chunks(part integer PRIMARY KEY, body bytea NOT NULL) ON COMMIT DROP')
-            homes = db.execute('SELECT subject,state FROM webos_files.home ORDER BY subject').fetchall()
+            homes = db.execute('''
+                SELECT h.subject,h.state,r.subject IS NOT NULL FROM webos_files.home h
+                LEFT JOIN webos_files.retired_home r USING(subject) ORDER BY h.subject
+            ''').fetchall()
             expected={}
             directories={p.name for p in users.iterdir()}
-            known={uuid.UUID(s[5:]).hex for s,_ in homes}
+            known={uuid.UUID(s[5:]).hex for s,_,_ in homes}
             if directories-known: raise ValueError('Archive contains an unknown account home')
-            for subject,state in homes:
+            for subject,state,retired in homes:
                 home=users/uuid.UUID(subject[5:]).hex
+                if retired:
+                    if home.name in directories:
+                        raise ValueError('Finish removing the retired Files directory before conversion')
+                    continue
                 if state!='ready':
                     raise ValueError('Finish pending home provisioning before migration')
                 for child,path,directory in scan(home):

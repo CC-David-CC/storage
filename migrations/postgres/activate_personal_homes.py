@@ -28,6 +28,7 @@ def activate(root, database, maximum):
                 'origin':marker['origin'],'thumbprint':marker['issuerThumbprint']})
             # Gateway challenge, transfer, usage and move receipts stay intact.
             # Version 2 fences old binaries from serving an obsolete permission snapshot.
+            local.execute('DROP TABLE IF EXISTS retired_homes')
             for table in ('permissions','users','metadata'):
                 local.execute('DROP TABLE '+table)
             local.execute('CREATE TABLE metadata (version INTEGER PRIMARY KEY CHECK(version=2))')

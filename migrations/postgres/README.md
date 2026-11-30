@@ -69,3 +69,20 @@ App migration owners declare namespaced commands and bind a validated saved item
 ### Revision-controlled app projects
 
 Migrations 017–018 add an item-level requirement for an exact accepted revision on replacements, renames and deletes. The previous signature remains callable for ordinary file operations. Application migration owners mark relational project items in the same transaction as their first accepted snapshot. Versioned overloads validate the item identity and ordinal under the Files write lock. The raw digest must also match. The runtime cannot mark or unmark protected items. A native reader can supply reconstructed JSON to the same signed Files gateway. The gateway preserves the accepted wire formatting and verifies the resulting size and digest before returning an open file descriptor.
+
+### Retired Files homes
+
+Apply 019 before importing a retained Files volume. A home and its permissions
+are separate relations. The permanent retirement marker is a third fact keyed
+by subject. A disabled home may be re-enabled after a suspension. A retired home
+must remain disabled, have no permission rows and consume no active-home slot.
+The operator import compares all three relations to the same source snapshot.
+Previously imported home and permission rows can acquire their missing
+retirement facts during the first fully compared checkpoint. Later retries
+verify its digest. Historical subject reservations preserve ownership without
+creating a registered account. Tree activation checks that a retired directory
+was removed by its original cleanup before continuing.
+
+The SQLite compatibility path includes the existing hosted Files cleanup from
+Storage commit `51dc679f00086c1e9e2900442812d49e050ef18e`. The versioned
+gateway creates the SQLite retirement relation only on a version 1 volume.
