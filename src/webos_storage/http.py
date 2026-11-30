@@ -32,6 +32,7 @@ class ReadResponse:
     size: int
     sha256: str
     binary: bool = False
+    revision: str | None = None
 
 async def offload(function,*args,cancel_result=None,**kwargs):
     # Keep the admission slot until the actual disk/SQLite work finishes, even
@@ -145,6 +146,19 @@ class FileGateway:
             chunks.write(chunk);total+=len(chunk)
         return chunks.getvalue()
 
+    def _revision_arguments(self, request, fields):
+        if 'previousRevision' not in request:
+            return {}
+        if request.get('operation') not in ('replace','replace-delta','delete','rename'):
+            raise Denied('A previous revision requires an existing file')
+        token = request['previousRevision']
+        if not isinstance(token,str) or not re.fullmatch(r'[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\.[1-9][0-9]{0,18}',token):
+            raise Denied('Invalid accepted file revision')
+        if not getattr(self.store,'supports_accepted_revisions',False):
+            raise Conflict('This file store cannot confirm the requested revision')
+        fields.append('previousRevision')
+        return {'previous_revision':token}
+
     async def _upload(self,request,use,principal,deadline,mutation_dispatched=lambda:None,mutation_completed=lambda:None):
         prefix=await self._read(request,principal=principal,deadline=deadline,length=4,idle=self.upload_idle)
         length=struct.unpack('>I',prefix)[0]
@@ -156,6 +170,7 @@ class FileGateway:
         expected=['resource','operation','path','format','size','sha256']
         if operation in ('replace','replace-delta'):expected+=['previousSHA256']
         if is_delta:expected+=['patchSize','patchSHA256']
+        revision_args = self._revision_arguments(metadata,expected)
         exact(metadata,expected)
         if metadata['resource']!='my-files' or operation not in ('create','replace','replace-delta') or metadata['format']!=('codi-file-delta/1' if is_delta else 'codi-binary-upload/1'):
             raise Denied('Unsupported binary upload')
@@ -181,7 +196,7 @@ class FileGateway:
             await offload(temporary.seek,0)
             if not is_delta:
                 mutation_dispatched()
-                result=await offload(self.store.put_stream,principal,path,temporary,size,digest,previous_sha256=metadata.get('previousSHA256'))
+                result=await offload(self.store.put_stream,principal,path,temporary,size,digest,previous_sha256=metadata.get('previousSHA256'),**revision_args)
                 mutation_completed();return result
             fd,base_size,base_hash=await offload(self.store.open_read_snapshot,principal,path,maximum_bytes=min(MAX_FILE_BYTES,self.store.per_user_bytes),cancel_result=lambda snapshot:os.close(snapshot[0]))
             try:
@@ -189,7 +204,7 @@ class FileGateway:
                 with tempfile.TemporaryFile(mode='w+b') as rebuilt:
                     await offload(delta.apply_patch,fd,base_size,temporary,received_size,rebuilt,size,digest)
                     mutation_dispatched()
-                    result=await offload(self.store.put_stream,principal,path,rebuilt,size,digest,previous_sha256=base_hash)
+                    result=await offload(self.store.put_stream,principal,path,rebuilt,size,digest,previous_sha256=base_hash,**revision_args)
                     mutation_completed();return result
             finally:os.close(fd)
 
@@ -236,7 +251,9 @@ class FileGateway:
         common=['resource','operation','path']
         extras={'create':['data'],'replace':['data','previousSHA256'],'delete':['previousSHA256'],'rename':['destination','previousSHA256'],'word-count':['previousSHA256']}
         if operation not in ('list','read','read-binary','version','mkdir','create','replace','delete','rename','word-count'):raise Denied('File operation not permitted')
-        exact(request,common+extras.get(operation,[]))
+        fields = common+extras.get(operation,[])
+        revision_args = self._revision_arguments(request,fields)
+        exact(request,fields)
         if request['resource']!='my-files':raise Denied('Personal file resource required')
         path='/'.join(parts(request['path']))
         if operation!='list' and not path:raise Denied('File path required')
@@ -246,11 +263,11 @@ class FileGateway:
                 raise Denied('Exact previous content hash required')
         if operation=='word-count':return self.store.word_count(principal,path,request['previousSHA256'])
         if operation=='list':return {'entries':self.store.list(principal,path)}
-        if operation in ('read','read-binary','version'):
-            fd,size,sha256=self.store.open_read_snapshot(principal,path,maximum_bytes=min(MAX_FILE_BYTES,self.store.per_user_bytes))
-            if operation=='version':
-                os.close(fd);return {'bytes':size,'sha256':sha256}
-            return ReadResponse(fd,size,sha256,binary=operation=='read-binary')
+        if operation=='version':
+            return self.store.file_version(principal,path,maximum_bytes=min(MAX_FILE_BYTES,self.store.per_user_bytes))
+        if operation in ('read','read-binary'):
+            fd,size,sha256,revision=self.store.open_revision_snapshot(principal,path,maximum_bytes=min(MAX_FILE_BYTES,self.store.per_user_bytes))
+            return ReadResponse(fd,size,sha256,binary=operation=='read-binary',revision=revision)
         if operation in ('create','replace'):
             text=request['data']
             if not isinstance(text,str) or len(text)>((MAX_FILE_BYTES+2)//3)*4:raise Denied('File size limit exceeded')
@@ -259,12 +276,12 @@ class FileGateway:
             # only the last quartet to reject noncanonical unused pad bits,
             # avoiding another full-size base64 copy of a large upload.
             if len(data)>MAX_FILE_BYTES or (text and base64.b64encode(data[-(len(data)%3 or 3):]).decode('ascii')!=text[-4:]):raise Denied('Canonical bounded file encoding required')
-            return self.store.put(principal,path,data,previous_sha256=request.get('previousSHA256'))
+            return self.store.put(principal,path,data,previous_sha256=request.get('previousSHA256'),**revision_args)
         if operation=='mkdir':self.store.mkdir(principal,path)
-        elif operation=='delete':self.store.delete(principal,path,previous_sha256=request['previousSHA256'])
+        elif operation=='delete':self.store.delete(principal,path,previous_sha256=request['previousSHA256'],**revision_args)
         else:
             destination='/'.join(parts(request['destination']))
-            self.store.rename(principal,path,destination,previous_sha256=request['previousSHA256'])
+            self.store.rename(principal,path,destination,previous_sha256=request['previousSHA256'],**revision_args)
         return {'ok':True}
 
     @staticmethod
@@ -329,6 +346,7 @@ class FileGateway:
                         read_fd=result.fd;length=result.size
                         await offload(self.quotas.extend,transfer,max(0,length-512))
                         response=web.StreamResponse(status=200,headers={'Content-Type':'application/octet-stream','Content-Length':str(length),'X-Codi-File-SHA256':result.sha256,'Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer'})
+                        if result.revision:response.headers['X-Codi-File-Revision']=result.revision
                         await response.prepare(request);remaining=length
                         while remaining:
                             block=await offload(os.read,read_fd,min(self.pacer.burst,remaining))
@@ -345,6 +363,7 @@ class FileGateway:
                     if length>MAX_REQUEST_BYTES:raise Denied('File response size limit exceeded')
                     await offload(self.quotas.extend,transfer,max(0,length-512))
                     response=web.StreamResponse(status=200,headers={'Content-Type':'application/json','Content-Length':str(length),'Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer'})
+                    if result.revision:response.headers['X-Codi-File-Revision']=result.revision
                     await response.prepare(request)
                     async def send(chunk):
                         await self.pacer.wait(principal.sub,len(chunk),deadline);await response.write(chunk)
@@ -361,10 +380,13 @@ class FileGateway:
                         length=min(block,remaining);raw=await offload(read_exact,read_fd,length)
                         await send(base64.b64encode(raw));remaining-=length
                     await send(suffix);await response.write_eof();return response
+                # Preserve the established JSON shape for previously packaged clients.
+                revision = result.pop('acceptedRevision',None) if isinstance(result,dict) else None
                 output=jose.dumps(result).encode()
                 if len(output)>MAX_REQUEST_BYTES:raise Denied('File response size limit exceeded')
                 await offload(self.quotas.extend,transfer,max(0,len(output)-512))
                 response=web.StreamResponse(status=200,headers={'Content-Type':'application/json','Content-Length':str(len(output)),'Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer'})
+                if revision:response.headers['X-Codi-File-Revision']=revision
                 await response.prepare(request)
                 for offset in range(0,len(output),self.pacer.burst):
                     chunk=output[offset:offset+self.pacer.burst];await self.pacer.wait(principal.sub,len(chunk),deadline);await response.write(chunk)

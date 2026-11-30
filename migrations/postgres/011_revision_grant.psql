@@ -1,0 +1,3 @@
+BEGIN;
+GRANT EXECUTE ON FUNCTION webos_files.require_revision(text[],text,text) TO :"files_role";
+COMMIT;

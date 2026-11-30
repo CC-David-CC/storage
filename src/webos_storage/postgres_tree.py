@@ -18,6 +18,7 @@ MAX_FILE = 128 * BLOCK
 
 
 class PostgresTreeStore(PostgresHomeStore):
+    supports_accepted_revisions = True
     metadata_version = 3
     metadata_schema = ('CREATE TABLE metadata(version integer PRIMARY KEY CHECK(version=3))',
                        PostgresHomeStore.metadata_schema[1],
@@ -106,6 +107,10 @@ class PostgresTreeStore(PostgresHomeStore):
             item,version,digest,size=self._info(db,list(parts(path)),integer(maximum_bytes,1,self.per_user_bytes))
         return item,version,size,digest
 
+    def file_version(self, principal, path, *, maximum_bytes):
+        item, ordinal, size, digest = self.file_identity(principal, path, maximum_bytes=maximum_bytes)
+        return {'bytes': size, 'sha256': digest, 'acceptedRevision': f'{item}.{ordinal}'}
+
     def version_batch(self, principal, paths, *, maximum_total_bytes=32*BLOCK):
         remaining=integer(maximum_total_bytes,1,32*BLOCK)
         if not isinstance(paths,list) or not 1<=len(paths)<=16 or any(not parts(path) for path in paths):
@@ -126,6 +131,10 @@ class PostgresTreeStore(PostgresHomeStore):
         return entries
 
     def open_read_snapshot(self, principal, path, *, maximum_bytes):
+        fd, size, digest, _ = self.open_revision_snapshot(principal, path, maximum_bytes=maximum_bytes)
+        return fd, size, digest
+
+    def open_revision_snapshot(self, principal, path, *, maximum_bytes):
         names=list(parts(path))
         with tempfile.TemporaryFile(mode='w+b',dir=self.state_root) as stream:
             with self.tree(principal) as db:
@@ -138,21 +147,21 @@ class PostgresTreeStore(PostgresHomeStore):
                     stream.write(block); actual.update(block)
                 if actual.hexdigest()!=digest: raise ValueError('Stored content differs from its accepted file digest')
             stream.seek(0)
-            return os.dup(stream.fileno()),size,digest
+            return os.dup(stream.fileno()),size,digest,f'{item}.{version}'
 
     def read(self, principal, path, *, maximum_bytes=None):
         limit=self.per_user_bytes if maximum_bytes is None else maximum_bytes
-        fd,_,digest=self.open_read_snapshot(principal,path,maximum_bytes=limit)
+        fd,_,digest,revision=self.open_revision_snapshot(principal,path,maximum_bytes=limit)
         with os.fdopen(fd,'rb') as stream:
-            return {'bytes':stream.read(),'sha256':digest}
+            return {'bytes':stream.read(),'sha256':digest,'acceptedRevision':revision}
 
-    def put(self, principal, path, data, *, previous_sha256=None, phase=lambda name: None):
+    def put(self, principal, path, data, *, previous_sha256=None, previous_revision=None, phase=lambda name: None):
         if not isinstance(data,bytes):
             raise Denied('File bytes required')
         return self.put_stream(principal,path,io.BytesIO(data),len(data),hashlib.sha256(data).hexdigest(),
-                               previous_sha256=previous_sha256,phase=phase)
+                               previous_sha256=previous_sha256,previous_revision=previous_revision,phase=phase)
 
-    def put_stream(self, principal, path, stream, size, sha256, *, previous_sha256=None, phase=lambda name: None):
+    def put_stream(self, principal, path, stream, size, sha256, *, previous_sha256=None, previous_revision=None, phase=lambda name: None):
         names=list(parts(path))
         integer(size,0,min(self.per_user_bytes,MAX_FILE))
         for digest in [sha256]+([] if previous_sha256 is None else [previous_sha256]):
@@ -178,7 +187,11 @@ class PostgresTreeStore(PostgresHomeStore):
                 phase('staged')
                 # Serialize large bytea assembly across writers before evaluating the aggregate.
                 db.execute('SELECT pg_advisory_xact_lock(4831,0)')
-                _,_,accepted,length=db.execute("""
+                if previous_revision is not None:
+                    if previous_sha256 is None:
+                        raise Denied('An accepted revision requires a previous content digest')
+                    db.execute("SELECT webos_files.require_revision(%s,%s,'replace')", (names,previous_revision))
+                item,ordinal,accepted,length=db.execute("""
                     SELECT * FROM webos_files.accept_file(%s,%s,
                         (SELECT coalesce(string_agg(bytes,''::bytea ORDER BY part),''::bytea) FROM pg_temp.incoming),%s)
                 """,(names,previous_sha256,sha256)).fetchone()
@@ -188,19 +201,23 @@ class PostgresTreeStore(PostgresHomeStore):
         except Exception as exc:
             if committing: raise CommitUncertain('File commit outcome uncertain; check accepted revision') from exc
             raise
-        return {'bytes':size,'sha256':accepted}
+        return {'bytes':size,'sha256':accepted,'acceptedRevision':f'{item}.{ordinal}'}
 
     def mkdir(self, principal, path):
         with self.mutation(principal) as db:
             db.execute('SELECT webos_files.make_directory(%s::text[])',(list(parts(path)),))
 
-    def delete(self, principal, path, *, previous_sha256=None):
+    def delete(self, principal, path, *, previous_sha256=None, previous_revision=None):
         with self.mutation(principal) as db:
+            if previous_revision is not None:
+                db.execute("SELECT webos_files.require_revision(%s,%s,'delete')",(list(parts(path)),previous_revision))
             db.execute('SELECT webos_files.change_location(%s,%s,NULL)',(list(parts(path)),previous_sha256))
 
-    def rename(self, principal, source, destination, *, previous_sha256=None):
+    def rename(self, principal, source, destination, *, previous_sha256=None, previous_revision=None):
         if not isinstance(previous_sha256,str) or not re.fullmatch('[0-9a-f]{64}',previous_sha256):
             raise Conflict('Exact previous file revision required')
         with self.mutation(principal) as db:
+            if previous_revision is not None:
+                db.execute("SELECT webos_files.require_revision(%s,%s,'rename')",(list(parts(source)),previous_revision))
             db.execute('SELECT webos_files.change_location(%s,%s,%s)',
                        (list(parts(source)),previous_sha256,list(parts(destination))))

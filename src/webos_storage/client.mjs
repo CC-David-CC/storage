@@ -2,6 +2,13 @@
 import {hash, requireThat} from '@webos/accounts/crypto';
 
 const MAX_FILE=128*1024*1024,MAX_RESPONSE=192*1024*1024;
+const fileRevision = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.[1-9][0-9]{0,18}$/;
+function revisionFrom(response) {
+  const value = response.headers.get('X-Codi-File-Revision');
+  if (value === null) return {};
+  requireThat(fileRevision.test(value), 'Invalid accepted file revision');
+  return {acceptedRevision:value};
+}
 export class FileRequestError extends Error{
   constructor(message,status,retryAfter=null){
     super(message);this.name='FileRequestError';this.status=status;
@@ -90,7 +97,8 @@ export class UserFiles{
       if(!response.ok)throw new FileRequestError('File service request failed ('+response.status+')',response.status,response.headers.get('Retry-After'));
       throw Error('Invalid file service response');
     }
-    if(!response.ok)throw new FileRequestError(value?.error||'File request failed',response.status,response.headers.get('Retry-After'));return value;
+    if(!response.ok)throw new FileRequestError(value?.error||'File request failed',response.status,response.headers.get('Retry-After'));
+    return Object.assign(value,revisionFrom(response));
   }
   async postBinary(path,body,headers){
     this.check();const response=await fetch(path,{method:'POST',mode:'same-origin',credentials:'same-origin',redirect:'error',cache:'no-store',referrerPolicy:POST_REFERRER_POLICY,headers:{'Content-Type':'application/json',...headers},body,signal:AbortSignal.timeout(910000)});
@@ -101,7 +109,7 @@ export class UserFiles{
     const data=new Uint8Array(size),reader=response.body.getReader();let offset=0;
     try{while(true){const {done,value}=await reader.read();if(done)break;requireThat(value.length<=size-offset,'Binary file exceeds declared size');data.set(value,offset);offset+=value.length;}}
     catch(error){await reader.cancel().catch(()=>{});throw error;}
-    this.check();requireThat(offset===size&&await hexDigest(data)===sha256,'Binary file integrity check failed');this.check();return {data,sha256};
+    this.check();requireThat(offset===size&&await hexDigest(data)===sha256,'Binary file integrity check failed');this.check();return {data,sha256,...revisionFrom(response)};
   }
   async request(operation,fields={},binary=null,binaryResponse=false){
     this.check();
@@ -176,8 +184,8 @@ export class UserFiles{
   }
   async version(path){
     const result=await this.request('version',{path});
-    requireThat(result&&Object.keys(result).length===2&&Number.isSafeInteger(result.bytes)&&result.bytes>=0&&result.bytes<=MAX_FILE&&typeof result.sha256==='string'&&/^[0-9a-f]{64}$/.test(result.sha256),'Invalid file version response');
-    return {bytes:result.bytes,sha256:result.sha256};
+    requireThat(result&&Object.keys(result).every(key=>['bytes','sha256','acceptedRevision'].includes(key))&&Number.isSafeInteger(result.bytes)&&result.bytes>=0&&result.bytes<=MAX_FILE&&typeof result.sha256==='string'&&/^[0-9a-f]{64}$/.test(result.sha256),'Invalid file version response');
+    return result;
   }
   async supportsVersionBatch(){
     this.check();const response=await fetch(this.base+'/version-batch-capabilities',{method:'GET',mode:'same-origin',credentials:'same-origin',redirect:'error',cache:'no-store',referrerPolicy:'no-referrer',signal:AbortSignal.timeout(10000)});
@@ -214,7 +222,7 @@ export class UserFiles{
     }
     const result=await this.request('read',{path}),data=decode(result.data);
     const actual=[...new Uint8Array(await crypto.subtle.digest('SHA-256',data))].map(b=>b.toString(16).padStart(2,'0')).join('');
-    requireThat(result.bytes===data.length&&result.sha256===actual,'File integrity check failed');return {data,sha256:actual};
+    requireThat(result.bytes===data.length&&result.sha256===actual,'File integrity check failed');return {data,sha256:actual,...(result.acceptedRevision ? {acceptedRevision:result.acceptedRevision} : {})};
   }
   async supportsStreamingUpload(){
     this.check();
@@ -231,7 +239,7 @@ export class UserFiles{
     const text=await response.text();requireThat(text.length<=1024,'Invalid delta capabilities');let result;try{result=JSON.parse(text)}catch{throw Error('Invalid delta capabilities')}
     return !!(result&&Object.keys(result).length===4&&result.version==='codi-file-delta/1'&&result.block===DELTA_BLOCK&&result.maxBytes===MAX_FILE&&result.maxOps===DELTA_MAX_OPS);
   }
-  async write(path,data,previousSHA256=null,{signal=null}={}){
+  async write(path,data,previousSHA256=null,{signal=null,previousRevision=null}={}){
     const check=()=>{this.check();if(signal?.aborted)throw new DOMException('Cancelled','AbortError')};check();
     if(typeof data==='string')data=new TextEncoder().encode(data);
     requireThat(data instanceof Uint8Array||(data instanceof Blob&&Object.prototype.toString.call(data)==='[object Blob]'),'File bytes or captured Blob required');
@@ -239,22 +247,36 @@ export class UserFiles{
     // Mirror-owned Blobs are already immutable snapshots and can be reused.
     const snapshot=data instanceof Blob?data:new Blob([data]),size=snapshot.size;requireThat(size<=MAX_FILE,'Files are limited to 128 MiB');
     const operation=previousSHA256===null?'create':'replace';let sha256=null;
+    if (previousRevision !== null) requireThat(previousSHA256 !== null && typeof previousRevision === 'string' && fileRevision.test(previousRevision),'Invalid previous file revision');
+    const condition = previousRevision === null ? {} : {previousRevision};
+    const commit = async (op, fields, binary = null) => {
+      const receipt = await this.request(op,{...fields,...condition},binary);
+      try {
+        requireThat(receipt?.bytes === size && receipt.sha256 === sha256,'Files did not confirm the uploaded bytes');
+        if (previousRevision !== null) {
+          const [id, ordinal] = previousRevision.split('.');
+          const expected = BigInt(ordinal) + (sha256 === previousSHA256 ? 0n : 1n);
+          requireThat(receipt.acceptedRevision === id+'.'+expected,'Files did not confirm the accepted revision');
+        }
+        return receipt;
+      } catch (error) { error.outcome='unknown'; throw error; }
+    };
     if(previousSHA256!==null&&size>=2*DELTA_BLOCK&&await this.supportsDelta()){
       const signatures=await this.request('delta-signatures',{path,previousSHA256});check();
       requireThat(signatures?.sha256===previousSHA256,'Delta base version changed');
       const result=await runFileWorker(this.workerUrl,'delta',snapshot,check,signal,{signature:signatures});check();
       requireThat(result&&typeof result.sha256==='string'&&/^[0-9a-f]{64}$/.test(result.sha256)&&(result.patch===null||(result.patch instanceof Blob&&result.patch.size<size&&typeof result.patchSHA256==='string'&&/^[0-9a-f]{64}$/.test(result.patchSHA256))),'Invalid delta worker result');
       sha256=result.sha256;
-      if(result.patch!==null)return this.request('replace-delta',{path,format:'codi-file-delta/1',size:size,sha256,previousSHA256,patchSize:result.patch.size,patchSHA256:result.patchSHA256},result.patch);
+      if(result.patch!==null)return commit('replace-delta',{path,format:'codi-file-delta/1',size:size,sha256,previousSHA256,patchSize:result.patch.size,patchSHA256:result.patchSHA256},result.patch);
     }
     if(await this.supportsStreamingUpload()){
       if(sha256===null)sha256=await runFileWorker(this.workerUrl,'hash',snapshot,check,signal);check();requireThat(typeof sha256==='string'&&/^[0-9a-f]{64}$/.test(sha256),'Invalid file digest');
-      return this.request(operation,{path,format:'codi-binary-upload/1',size:size,sha256,...(previousSHA256===null?{}:{previousSHA256})},snapshot);
+      return commit(operation,{path,format:'codi-binary-upload/1',size:size,sha256,...(previousSHA256===null?{}:{previousSHA256})},snapshot);
     }
     // Legacy JSON fallback still encodes on the main thread; not release-ready
     // for the all-heavy-processing-off-thread goal.
-    const legacy=new Uint8Array(await snapshot.arrayBuffer());check();return this.request(operation,{path,data:encode(legacy),...(previousSHA256===null?{}:{previousSHA256})});
+    const legacy=new Uint8Array(await snapshot.arrayBuffer());check();sha256=await hexDigest(legacy);check();return commit(operation,{path,data:encode(legacy),...(previousSHA256===null?{}:{previousSHA256})});
   }
-  remove(path,previousSHA256=null){return this.request('delete',{path,previousSHA256});}
-  rename(path,destination,previousSHA256){return this.request('rename',{path,destination,previousSHA256});}
+  remove(path,previousSHA256=null,{previousRevision}={}){return this.request('delete',{path,previousSHA256,previousRevision});}
+  rename(path,destination,previousSHA256,{previousRevision}={}){return this.request('rename',{path,destination,previousSHA256,previousRevision});}
 }

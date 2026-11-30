@@ -354,6 +354,15 @@ class UserStore:
                 for descriptor in [fd,parent,home]:
                     if descriptor is not None:os.close(descriptor)
 
+    def open_revision_snapshot(self, principal, path, *, maximum_bytes):
+        snapshot = self.open_read_snapshot(principal, path, maximum_bytes=maximum_bytes)
+        return (*snapshot, None)
+
+    def file_version(self, principal, path, *, maximum_bytes):
+        fd, size, digest = self.open_read_snapshot(principal, path, maximum_bytes=maximum_bytes)
+        os.close(fd)
+        return {'bytes': size, 'sha256': digest}
+
     def open_read_snapshot(self,principal,path,*,maximum_bytes):
         """Open one private file and hash it in chunks; caller owns the returned fd.
 

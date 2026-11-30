@@ -110,6 +110,27 @@ with connect(owner) as one:
     refused(one,'23503','SELECT webos_files.change_location(%s,NULL,NULL)',(['Documents'],))
     one.execute('SELECT webos_files.change_location(%s,%s,NULL)',(['Documents','Final.pdf'],winner))
     assert accept(one,['Documents','Final.pdf'],None,b'Reused path')[0]!=f
+# A repeated digest and a reused name each require the separately accepted revision.
+condition = 'SELECT webos_files.require_revision(%s,%s,%s)'
+path = ['Revision fixture.pdf']
+with connect(owner) as one:
+    first = accept(one,path,None,b'Original')
+    second = accept(one,path,first[2],b'Changed')
+    third = accept(one,path,second[2],b'Original')
+    token = lambda row: f'{row[0]}.{row[1]}'
+    assert first[0] == third[0] and first[2] == third[2] and third[1] == 3
+    for op in ('replace','rename','delete'):
+        refused(one,'WF409',condition,(path,token(first),op))
+        one.execute(condition,(path,token(third),op))
+    assert accept(one,path,third[2],b'Original') == third
+    one.execute('SELECT webos_files.change_location(%s,%s,NULL)',(path,third[2]))
+    recreated = accept(one,path,None,b'Original')
+    assert recreated[0] != first[0] and recreated[1] == 1
+    refused(one,'WF409',condition,(path,token(first),'replace'))
+    one.execute(condition,(path,token(recreated),'replace'))
+with connect(other) as two:
+    accept(two,path,None,b'Original')
+    refused(two,'WF409',condition,(path,token(recreated),'replace'))
 with psycopg.connect(dbname=db_name) as audit:
     assert audit.execute('SELECT ordinal,digest,actor FROM webos_files.revision WHERE subject=%s AND id=%s ORDER BY ordinal',(owner[0],f)).fetchall()==[(1,sha,owner[0]),(2,winner,owner[0])]
     assert audit.execute('SELECT bytes FROM webos_files.content WHERE digest=%s',(sha,)).fetchone()==(binary,)
@@ -117,4 +138,5 @@ with psycopg.connect(dbname=db_name) as audit:
     audit.execute('DELETE FROM webos_identity.registered_session WHERE sid IN (%s,%s)',(owner[1],other[1]))
 print(json.dumps({'twoOwnerIsolation':True,'opaquePdfAndEmptyBytes':True,'concurrentWinners':len(winners),
     'precommitFailureRolledBack':True,'renameRetainedIdentity':True,'deleteAndRecreateNewIdentity':True,
+    'returnedBytesRequireNewOrdinal':True,'recreatedFileRequiresNewId':True,'foreignRevisionRefused':True,
     'originalEvidenceRetained':True,'wrongDigestAndOldGatewayRefused':True}))
