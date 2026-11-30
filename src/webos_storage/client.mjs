@@ -98,7 +98,8 @@ export class UserFiles{
       throw Error('Invalid file service response');
     }
     if(!response.ok)throw new FileRequestError(value?.error||'File request failed',response.status,response.headers.get('Retry-After'));
-    return Object.assign(value,revisionFrom(response));
+    if (!response.headers.has('X-Codi-File-Revision')) return value;
+    return {...value,...revisionFrom(response)};
   }
   async postBinary(path,body,headers){
     this.check();const response=await fetch(path,{method:'POST',mode:'same-origin',credentials:'same-origin',redirect:'error',cache:'no-store',referrerPolicy:POST_REFERRER_POLICY,headers:{'Content-Type':'application/json',...headers},body,signal:AbortSignal.timeout(910000)});
