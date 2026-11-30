@@ -1,5 +1,9 @@
 -- A test-only actor in a transaction that rolls back in its entirety.
 BEGIN;
+SELECT to_regclass('webos_files.tree_authority') IS NOT NULL AS tree_schema \gset
+\if :tree_schema
+SELECT set_config('webos_files.tree_epoch',epoch::text,true) FROM webos_files.tree_authority \g /dev/null
+\endif
 SELECT 'user:' || gen_random_uuid() AS subject, gen_random_uuid() AS sid \gset
 INSERT INTO webos_identity.account(subject,username,password_hash,created)
   VALUES(:'subject','qa'||left(replace(substr(:'subject',6),'-',''),24),'synthetic-unusable-hash',0);

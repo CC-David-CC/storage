@@ -1,5 +1,6 @@
 """Two independent runtime transactions exercise content isolation, reconstruction and conditional writes."""
 from concurrent.futures import ThreadPoolExecutor
+import base64
 import hashlib
 import json
 import re
@@ -8,6 +9,7 @@ from threading import Barrier
 import uuid
 
 import psycopg
+from cryptography.hazmat.primitives.asymmetric import ec
 
 db_name=sys.argv[1]
 if not re.fullmatch(r'webos_qa_restore_[0-9]{8}_[a-z0-9]+',db_name):
@@ -15,20 +17,25 @@ if not re.fullmatch(r'webos_qa_restore_[0-9]{8}_[a-z0-9]+',db_name):
 def digest(data):
     return hashlib.sha256(data).hexdigest()
 
+def as_b64(data):
+    return base64.urlsafe_b64encode(data).decode().rstrip('=')
+
 def fixture(operator):
     sid=uuid.uuid4()
     subject='user:'+str(uuid.uuid4())
+    public=ec.generate_private_key(ec.SECP256R1()).public_key().public_numbers()
+    x,y=(as_b64(n.to_bytes(32,'big')) for n in (public.x,public.y))
     operator.execute("INSERT INTO webos_identity.account(subject,username,password_hash,created) VALUES(%s,%s,'fixture-unusable',0)",
                      (subject,'qatree'+sid.hex[:18]))
     operator.execute("""INSERT INTO webos_identity.registered_session(token_digest,sid,subject,account_generation,deadline,key_x,key_y)
-                VALUES(%s,%s,%s,0,extract(epoch FROM now())::bigint+1200,repeat('a',43),repeat('b',43))""", (sid.hex+'q'*11,sid,subject))
-    return subject,str(sid)
+                VALUES(%s,%s,%s,0,extract(epoch FROM now())::bigint+1200,%s,%s)""", (as_b64(hashlib.sha256(sid.bytes).digest()),sid,subject,x,y))
+    return subject,str(sid),x,y
 
 def connect(actor, bind=True):
     conn=psycopg.connect(dbname=db_name)
     conn.execute('SET LOCAL ROLE webos_qa_files')
     conn.execute("""SELECT set_config('webos_files.subject',%s,true),set_config('webos_files.session',%s,true),
-                set_config('webos_files.key_x',repeat('a',43),true),set_config('webos_files.key_y',repeat('b',43),true)""",actor)
+                set_config('webos_files.key_x',%s,true),set_config('webos_files.key_y',%s,true)""",actor)
     if bind:
         conn.execute("SELECT set_config('webos_files.tree_epoch',epoch::text,true) FROM webos_files.tree_authority")
     return conn
@@ -107,6 +114,7 @@ with psycopg.connect(dbname=db_name) as audit:
     assert audit.execute('SELECT ordinal,digest,actor FROM webos_files.revision WHERE subject=%s AND id=%s ORDER BY ordinal',(owner[0],f)).fetchall()==[(1,sha,owner[0]),(2,winner,owner[0])]
     assert audit.execute('SELECT bytes FROM webos_files.content WHERE digest=%s',(sha,)).fetchone()==(binary,)
     assert audit.execute('SELECT count(*) FROM webos_files.content WHERE digest=%s',(digest(b'interrupted'),)).fetchone()==(0,)
+    audit.execute('DELETE FROM webos_identity.registered_session WHERE sid IN (%s,%s)',(owner[1],other[1]))
 print(json.dumps({'twoOwnerIsolation':True,'opaquePdfAndEmptyBytes':True,'concurrentWinners':len(winners),
     'precommitFailureRolledBack':True,'renameRetainedIdentity':True,'deleteAndRecreateNewIdentity':True,
     'originalEvidenceRetained':True,'wrongDigestAndOldGatewayRefused':True}))

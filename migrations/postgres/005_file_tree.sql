@@ -18,7 +18,7 @@ CREATE TABLE webos_files.location (
     PRIMARY KEY(subject,id), FOREIGN KEY(subject,id) REFERENCES webos_files.item,
     FOREIGN KEY(subject,parent) REFERENCES webos_files.location(subject,id),
     UNIQUE NULLS NOT DISTINCT(subject,parent,name),
-    CHECK(octet_length(name) BETWEEN 1 AND 255 AND left(name,1)<>'.'
+    CHECK(octet_length(name)>=1 AND octet_length(name)<=255 AND left(name,1)<>'.'
        AND name !~ '[[:cntrl:]/%?#]' AND strpos(name,chr(92))=0)
 );
 CREATE TABLE webos_files.revision (

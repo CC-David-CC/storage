@@ -8,6 +8,10 @@ if not re.fullmatch(r'webos_qa_restore_[0-9]{8}_[a-z0-9]+',database) or not re.f
     raise ValueError('A restored database and a disposable Files test login are required')
 args=['psql','-XqAt','-v','ON_ERROR_STOP=1','-v','username='+username,'-d',database]
 fixture="""
+SELECT to_regclass('webos_files.tree_authority') IS NOT NULL AS tree_schema \\gset
+\\if :tree_schema
+SELECT set_config('webos_files.tree_epoch',epoch::text,true) FROM webos_files.tree_authority \\g /dev/null
+\\endif
 SELECT s.subject, s.sid::text, s.key_x AS x, s.key_y AS y
   FROM webos_identity.registered_session s JOIN webos_identity.account a USING(subject)
  WHERE a.username=:'username' AND NOT a.disabled AND s.deadline>extract(epoch FROM now())
