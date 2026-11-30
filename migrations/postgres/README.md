@@ -38,3 +38,16 @@ Locations and revisions vary independently. Fetch the current revision with the 
 For conversion, stop the version 2 gateway and take a matching database and Files backup. Run `activate_file_tree.py /private/gateway-root --database 'service=files_migration'` with Python 3, psycopg and the schema-owner migration credential on the stopped checkpoint. It holds both Files locks, imports under one PostgreSQL transaction, recursively compares owner-scoped paths and folder kinds, then reads the accepted file bytes back against each original. Version 3 is recorded only after the database commits. An interrupted switch can reverify the same original. Once activated, the previous writer cannot operate against the converted database. Keep the previous compatible database and Files copy together for rollback. The runtime can start with an empty private `account-files/users` directory.
 
 Version 3 still uses the local gateway database for transfer allowances, authorization challenge consumption and earlier operation receipts. Offline filesystem folder-marker repair belongs to its original volume. App-specific editable projects still need domain relations and reconstruction before app qualification.
+
+### Gateway challenges, grants and transfer usage
+
+Migration 012 and `import_gateway_admission.py VOLUME DATABASE` stage a stopped version 3 gateway into its matching restored PostgreSQL database. The importer checks the volume and tree identities, holds both Files locks, copies the four source projections in one transaction and compares every row in both directions with multiset semantics. An exact second run verifies the data again. This migration prepares the relations. The serving gateway still uses its SQLite tables for these operations.
+
+| Relation | Candidate key and dependencies |
+| --- | --- |
+| Gateway challenge | The nonce determines one key thumbprint, request digest and expiry. These are attributes of the same challenge. A key can have several outstanding requests. |
+| Spent grant | The issuer's random grant ID determines its expiry. A consumed grant survives removal of its challenge. The source retained no grant-to-challenge history. |
+| Day and subject usage | A day identifies a recorded accounting period. Within a period the immutable subject determines its cumulative reserved bytes. The source's shared daily total equals the sum across subjects. Reconstruction preserves an explicitly recorded zero-total day even without any subject rows. |
+| Active transfer | A transfer ID determines the subject, accounting day, bytes reserved for that transfer and expiry. Several simultaneous slots may share one subject-day. Finished transfers still contribute to the daily total, so per-day usage is independent of the current slot list. |
+
+The import rejects a changed day total, an unknown subject, an unaccounted slot or active reservations larger than the day's subject usage. It preserves every challenge and spent grant including entries due to expire. Further work moves admission and expiry to transactional runtime functions, enforces budgets under contention, retires the SQLite writer and checks restart and revocation from the packaged gateway.
