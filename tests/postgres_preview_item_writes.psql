@@ -1,0 +1,14 @@
+-- Run on a disposable installation after 025 with the ordinary Files role.
+BEGIN;
+SET LOCAL ROLE :"files_role";
+DO $$
+BEGIN
+    IF NOT (SELECT relrowsecurity FROM pg_class WHERE oid='webos_files.preview_item'::regclass)
+      OR has_table_privilege(current_user,'webos_files.preview_item','SELECT,INSERT,UPDATE,DELETE')
+      OR has_function_privilege(current_user,'webos_files.check_expected(text,uuid,bigint,text)','EXECUTE') THEN
+        RAISE EXCEPTION 'Runtime can bypass or alter an item preview gate';
+    END IF;
+END;
+$$;
+SELECT 'PASS restricted Files role cannot inspect or alter preview items or call the internal write check';
+ROLLBACK;

@@ -96,3 +96,5 @@ other pairs. Migration 021 lets the signed gateway check that pair for its
 current key-bound registered session. Only the operator manages enrollment.
 Run `tests/postgres_app_previews.psql` with `files_role` set to the actual
 restricted gateway role to exercise per-app isolation, withdrawal and logout.
+
+Migration 025 lets an owning app bind a versioned Files item to its existing account preview. Its key is the immutable Files subject and item ID. The app enrollment remains a separate fact keyed by app and subject. The writer checks enrollment before returning an identical-byte receipt and before applying a write, rename or deletion. Unbound items retain their existing revision rules. The first consumer is Surveys. Its personal Files test exercises an enrolled owner, a second account, unchanged and changed bytes, stale ordinals and revocation using the non-owner Files role.
