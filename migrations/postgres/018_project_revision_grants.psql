@@ -1,0 +1,4 @@
+BEGIN;
+GRANT EXECUTE ON FUNCTION webos_files.accept_file(text[],text,bytea,text,text),
+    webos_files.change_location(text[],text,text[],text) TO :"files_role";
+COMMIT;

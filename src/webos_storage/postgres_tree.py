@@ -18,6 +18,7 @@ MAX_FILE = 128 * BLOCK
 
 
 class PostgresTreeStore(PostgresHomeStore):
+    native_project_reader = None
     supports_accepted_revisions = True
     metadata_version = 3
     metadata_schema = ('CREATE TABLE metadata(version integer PRIMARY KEY CHECK(version=3))',
@@ -36,6 +37,9 @@ class PostgresTreeStore(PostgresHomeStore):
         if db.execute('SELECT epoch::text FROM webos_files.tree_authority').fetchall()!=[(epoch,)]:
             raise ValueError('Retained file tree does not match its database checkpoint')
         self.tree_epoch = epoch
+        self.versioned_writes, = db.execute(
+            "SELECT to_regprocedure('webos_files.accept_file(text[],text,bytea,text,text)') IS NOT NULL"
+        ).fetchone()
         limits=(self.per_user_bytes,self.per_user_entries,self.total_bytes,self.total_entries)
         if db.execute('SELECT home_bytes,home_entries,total_bytes,total_entries FROM webos_files.tree_config').fetchall()!=[limits]:
             raise ValueError('Gateway and database file quotas differ')
@@ -146,6 +150,21 @@ class PostgresTreeStore(PostgresHomeStore):
                     if len(block)!=amount: raise ValueError('Incomplete stored file')
                     stream.write(block); actual.update(block)
                 if actual.hexdigest()!=digest: raise ValueError('Stored content differs from its accepted file digest')
+                if self.native_project_reader is not None:
+                    model = self.native_project_reader(db, names, item, version)
+                    if model is not None:
+                        from .json_wire import emit_json
+                        stream.seek(0)
+                        template = stream.read()
+                        stream.seek(0)
+                        stream.truncate()
+                        rendered = hashlib.sha256()
+                        def write(block):
+                            stream.write(block)
+                            rendered.update(block)
+                        emit_json(model, template, write)
+                        if stream.tell() != size or rendered.hexdigest() != digest:
+                            raise ValueError('Reconstructed project differs from its accepted revision')
             stream.seek(0)
             return os.dup(stream.fileno()),size,digest,f'{item}.{version}'
 
@@ -187,14 +206,18 @@ class PostgresTreeStore(PostgresHomeStore):
                 phase('staged')
                 # Serialize large bytea assembly across writers before evaluating the aggregate.
                 db.execute('SELECT pg_advisory_xact_lock(4831,0)')
-                if previous_revision is not None:
-                    if previous_sha256 is None:
-                        raise Denied('An accepted revision requires a previous content digest')
+                if previous_revision is not None and previous_sha256 is None:
+                    raise Denied('An accepted revision requires a previous content digest')
+                if previous_revision is not None and not self.versioned_writes:
                     db.execute("SELECT webos_files.require_revision(%s,%s,'replace')", (names,previous_revision))
-                item,ordinal,accepted,length=db.execute("""
-                    SELECT * FROM webos_files.accept_file(%s,%s,
-                        (SELECT coalesce(string_agg(bytes,''::bytea ORDER BY part),''::bytea) FROM pg_temp.incoming),%s)
-                """,(names,previous_sha256,sha256)).fetchone()
+                payload = "(SELECT coalesce(string_agg(bytes,''::bytea ORDER BY part),''::bytea) FROM pg_temp.incoming)"
+                if self.versioned_writes:
+                    row = db.execute(f'SELECT * FROM webos_files.accept_file(%s,%s,{payload},%s,%s)',
+                                     (names,previous_sha256,sha256,previous_revision))
+                else:
+                    row = db.execute(f'SELECT * FROM webos_files.accept_file(%s,%s,{payload},%s)',
+                                     (names,previous_sha256,sha256))
+                item,ordinal,accepted,length = row.fetchone()
                 if (accepted,length)!=(sha256,size): raise ValueError('Unconfirmed stored file')
                 committing=True
             phase('committed')
