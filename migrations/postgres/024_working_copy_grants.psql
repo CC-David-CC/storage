@@ -1,0 +1,6 @@
+BEGIN;
+GRANT EXECUTE ON FUNCTION webos_teams.documents(text),webos_teams.document_grants(text,uuid,text[]),
+    webos_teams.document_copy(text,text[]),webos_teams.share_document(text,uuid,text[],text,text,text),
+    webos_teams.take_document(text,uuid,uuid,text,uuid),webos_teams.submit_document(text,uuid,uuid,text[],text,text)
+    TO :"files_role";
+COMMIT;
