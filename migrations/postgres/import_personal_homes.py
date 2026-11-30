@@ -1,0 +1,83 @@
+"""Import a quiescent UserStore ownership and ACL checkpoint through an operator's psql connection."""
+import argparse
+import csv
+import io
+import json
+import re
+import sqlite3
+import subprocess
+from contextlib import closing
+from pathlib import Path
+
+
+def copy_rows(table, rows):
+    out = io.StringIO(newline='')
+    writer = csv.writer(out, quoting=csv.QUOTE_ALL, lineterminator='\n')
+    for row in rows:
+        # These columns are identifiers, enum labels or integers. Keep the
+        # psql COPY stream single-line even if a source database is damaged.
+        if any(type(value) is not int and
+               (not isinstance(value, str) or not re.fullmatch('[a-z0-9:-]+', value)) for value in row):
+            raise ValueError('Invalid checkpoint value in ' + table)
+        writer.writerow(row)
+    return 'COPY ' + table + ' FROM STDIN WITH (FORMAT csv);\n' + out.getvalue() + '\\.\n'
+
+
+def run(source, database):
+    with closing(sqlite3.connect(source.resolve(strict=True).as_uri() + '?mode=ro', uri=True)) as old:
+        old.execute('BEGIN')
+        if old.execute('PRAGMA integrity_check').fetchall() != [('ok',)] or old.execute('PRAGMA foreign_key_check').fetchall():
+            raise ValueError('Source integrity check failed')
+        if old.execute('SELECT version FROM metadata').fetchall() != [(1,)]:
+            raise ValueError('Unexpected File permissions version')
+        homes = old.execute('SELECT subject,home_id,state,enabled,created FROM users ORDER BY subject').fetchall()
+        permissions = old.execute('SELECT subject,resource,operation,allowed FROM permissions ORDER BY 1,2,3').fetchall()
+    sql = """
+BEGIN;
+SET LOCAL row_security = off;
+LOCK TABLE webos_files.home, webos_files.home_permission IN SHARE ROW EXCLUSIVE MODE;
+CREATE TEMP TABLE source_home (
+  subject text PRIMARY KEY, home_id text NOT NULL UNIQUE, state text NOT NULL,
+  enabled integer NOT NULL CHECK(enabled IN (0,1)), created bigint NOT NULL
+) ON COMMIT DROP;
+CREATE TEMP TABLE source_permission (
+  subject text NOT NULL REFERENCES source_home, resource text NOT NULL, operation text NOT NULL,
+  allowed integer NOT NULL CHECK(allowed IN (0,1)), PRIMARY KEY(subject,resource,operation)
+) ON COMMIT DROP;
+"""
+    sql += copy_rows('source_home', homes) + copy_rows('source_permission', permissions)
+    sql += """
+DO $import$
+BEGIN
+    IF NOT EXISTS (SELECT FROM webos_files.home) THEN
+        INSERT INTO webos_files.home SELECT subject,state,enabled::boolean,created FROM source_home;
+        INSERT INTO webos_files.home_permission SELECT subject,operation,allowed::boolean FROM source_permission;
+    END IF;
+END;
+$import$;
+CREATE TEMP VIEW reconstructed_home AS
+    SELECT subject, replace(substr(subject,6),'-','') AS home_id, state, enabled::integer, created FROM webos_files.home;
+CREATE TEMP VIEW reconstructed_permission AS
+    SELECT subject,'my-files'::text AS resource,operation,allowed::integer FROM webos_files.home_permission;
+DO $compare$
+BEGIN
+    IF EXISTS ((TABLE source_home EXCEPT ALL TABLE reconstructed_home)
+               UNION ALL (TABLE reconstructed_home EXCEPT ALL TABLE source_home))
+    OR EXISTS ((TABLE source_permission EXCEPT ALL TABLE reconstructed_permission)
+               UNION ALL (TABLE reconstructed_permission EXCEPT ALL TABLE source_permission)) THEN
+        RAISE EXCEPTION 'Reconstructed personal homes or permissions differ from the supplied checkpoint';
+    END IF;
+END;
+$compare$;
+COMMIT;
+"""
+    subprocess.run(['psql','-Xq','-v','ON_ERROR_STOP=1','--dbname',database], text=True, input=sql, check=True)
+    print(json.dumps({'homes':len(homes), 'permissions':len(permissions), 'bidirectionalEquality':True}))
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('source', type=Path)
+    parser.add_argument('--database', required=True, help='Protected libpq service or local database name')
+    args = parser.parse_args()
+    run(args.source, args.database)

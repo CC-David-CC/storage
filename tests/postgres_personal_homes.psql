@@ -1,0 +1,51 @@
+-- Run in qualification as an operator able to SET ROLE to the Files reader.
+-- All test subjects, permissions and sessions roll back.
+BEGIN;
+SELECT 'user:' || gen_random_uuid() AS a, 'user:' || gen_random_uuid() AS b,
+       gen_random_uuid() AS a_sid, gen_random_uuid() AS b_sid \gset
+INSERT INTO webos_identity.account(subject,username,password_hash,created)
+    SELECT sub,'qa'||left(replace(substr(sub,6),'-',''),24),'synthetic-unusable-hash',0
+      FROM (VALUES (:'a'),(:'b')) AS data(sub);
+INSERT INTO webos_identity.registered_session(token_digest,sid,subject,account_generation,deadline,key_x,key_y)
+    SELECT replace(sid,'-','')||repeat('a',11), sid::uuid, sub, 0,
+           extract(epoch FROM statement_timestamp())::bigint+600, repeat('a',43),repeat('b',43)
+      FROM (VALUES (:'a_sid',:'a'),(:'b_sid',:'b')) AS data(sid,sub);
+INSERT INTO webos_files.home VALUES (:'a','ready',true,0),(:'b','ready',true,0);
+INSERT INTO webos_files.home_permission VALUES
+    (:'a','read',true),(:'a','replace',false),(:'b','read',true);
+CREATE FUNCTION pg_temp.require(result boolean, label text) RETURNS void LANGUAGE plpgsql AS $proof$
+BEGIN
+    IF result IS DISTINCT FROM true THEN RAISE EXCEPTION 'Failure: %', label; END IF;
+END;
+$proof$;
+SET LOCAL ROLE :"files_role";
+SELECT pg_temp.require((SELECT NOT rolsuper AND NOT rolbypassrls FROM pg_roles WHERE rolname=current_user)
+    AND row_security_active('webos_files.home') AND row_security_active('webos_files.home_permission'),
+    'scoped reader and active RLS');
+SELECT pg_temp.require(NOT EXISTS(TABLE webos_files.home), 'unbound session');
+SELECT set_config('webos_files.subject',:'a',true),set_config('webos_files.session',:'a_sid',true) \g /dev/null
+SELECT pg_temp.require((SELECT array_agg(subject) FROM webos_files.home)=ARRAY[:'a'], 'only own home');
+SELECT pg_temp.require((SELECT count(*)=2 AND count(*) FILTER (WHERE NOT allowed)=1
+    AND bool_and(subject=:'a') FROM webos_files.home_permission), 'own explicit permissions');
+SELECT pg_temp.require(NOT has_table_privilege(current_user,'webos_files.home_permission','UPDATE')
+    AND NOT has_table_privilege(current_user,'webos_files.home','INSERT'), 'no self-provisioning or escalation');
+SELECT set_config('webos_files.session',:'b_sid',true) \g /dev/null
+SELECT pg_temp.require(NOT EXISTS(TABLE webos_files.home), 'another session cannot claim the subject');
+SELECT set_config('webos_files.subject',:'b',true) \g /dev/null
+SELECT pg_temp.require((SELECT array_agg(subject) FROM webos_files.home)=ARRAY[:'b'], 'second owner isolation');
+RESET ROLE;
+UPDATE webos_identity.account SET disabled=true WHERE subject=:'b';
+SET LOCAL ROLE :"files_role";
+SELECT pg_temp.require(NOT EXISTS(TABLE webos_files.home_permission), 'disabled account');
+RESET ROLE;
+UPDATE webos_identity.account SET disabled=false,generation=generation+1 WHERE subject=:'b';
+SET LOCAL ROLE :"files_role";
+SELECT pg_temp.require(NOT EXISTS(TABLE webos_files.home), 'revoked generation');
+RESET ROLE;
+UPDATE webos_identity.registered_session SET deadline=0 WHERE sid=:'a_sid';
+SET LOCAL ROLE :"files_role";
+SELECT set_config('webos_files.subject',:'a',true),set_config('webos_files.session',:'a_sid',true) \g /dev/null
+SELECT pg_temp.require(NOT EXISTS(TABLE webos_files.home), 'expired session');
+RESET ROLE;
+ROLLBACK;
+\echo Personal home RLS checks passed
