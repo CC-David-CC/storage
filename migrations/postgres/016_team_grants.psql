@@ -1,0 +1,5 @@
+BEGIN;
+GRANT USAGE ON SCHEMA webos_teams TO :"files_role";
+GRANT EXECUTE ON FUNCTION webos_teams.my_businesses(),webos_teams.create_business(uuid,text),webos_teams.set_worker(uuid,text,boolean),
+    webos_teams.set_grant(uuid,uuid,text,text,boolean) TO :"files_role";
+COMMIT;
