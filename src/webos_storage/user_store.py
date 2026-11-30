@@ -86,6 +86,9 @@ def private_directory(path):
     return path
 
 class UserStore:
+    metadata_version = 1
+    metadata_schema = SCHEMA
+
     def __init__(self, state_root, data_root, *, clock=time.time,
                  per_user_bytes=1024*1024*1024, per_user_entries=1024,
                  total_bytes=10*1024*1024*1024, total_entries=100000, maximum_users=1024,
@@ -123,11 +126,12 @@ class UserStore:
             if new:
                 with self.db() as db:
                     db.execute('BEGIN IMMEDIATE')
-                    for statement in SCHEMA:
+                    for statement in self.metadata_schema:
                         db.execute(statement)
-                    db.execute('INSERT INTO metadata VALUES(1)');db.commit()
+                    self._initialize_metadata(db)
+                    db.commit()
             with self.db() as db:
-                if db.execute('SELECT version FROM metadata').fetchall() != [(1,)] or db.execute('PRAGMA integrity_check').fetchall() != [('ok',)] or db.execute('PRAGMA foreign_key_check').fetchall():
+                if db.execute('SELECT version FROM metadata').fetchall() != [(self.metadata_version,)] or db.execute('PRAGMA integrity_check').fetchall() != [('ok',)] or db.execute('PRAGMA foreign_key_check').fetchall():
                     raise ValueError('Permission database unavailable; retain it for recovery')
             if not self.users_path.exists():
                 if not new:
@@ -138,6 +142,9 @@ class UserStore:
             # Only transaction staging files are removed. Committed file names
             # are never recreated, replaced or repaired during startup.
             self._usage(clean_staging=True)
+
+    def _initialize_metadata(self, db):
+        db.execute('INSERT INTO metadata VALUES(?)', (self.metadata_version,))
 
     @staticmethod
     def _sync_directory(path):
@@ -215,29 +222,7 @@ class UserStore:
                 raise Denied('Personal storage disabled')
             folder = self._home(home_id)
             if row[1] == 'pending':
-                phase('registered')
-                try:
-                    folder.mkdir(mode=0o700)
-                except FileExistsError:
-                    pass
-                private_directory(folder)
-                self._sync_directory(self.users_path)
-                # Pending homes may contain only our empty, private starter
-                # directories after an interrupted initialization. Never adopt
-                # unexpected data or recreate folders after the account is ready.
-                for entry in folder.iterdir():
-                    if entry.name not in self.initial_folders:
-                        raise ValueError('Uncommitted home contains data; retain for recovery')
-                    private_directory(entry)
-                    if any(entry.iterdir()):raise ValueError('Uncommitted home contains data; retain for recovery')
-                phase('directory-created')
-                _, _, entries = self._usage(clean_staging=True)
-                missing = [name for name in self.initial_folders if not (folder/name).exists()]
-                if entries + len(missing) > self.total_entries:raise Denied('Storage entry quota exceeded')
-                for name in missing:
-                    (folder/name).mkdir(mode=0o700)
-                    self._sync_directory(folder)
-                    phase('starter-folder-created')
+                self._prepare_home(folder, phase)
                 db.execute('BEGIN IMMEDIATE')
                 for operation in OPERATIONS:
                     db.execute('INSERT INTO permissions VALUES(?,?,?,1)', (principal.sub, 'my-files', operation))
@@ -249,6 +234,34 @@ class UserStore:
                 # silently create an empty replacement with the same identity.
                 private_directory(folder)
             return {'subject': principal.sub, 'storageId': home_id, 'ready': True}
+
+    def _prepare_home(self, folder, phase):
+        phase('registered')
+        try:
+            folder.mkdir(mode=0o700)
+        except FileExistsError:
+            pass
+        private_directory(folder)
+        self._sync_directory(self.users_path)
+        # Pending homes may contain only our empty, private starter
+        # directories after an interrupted initialization. Never adopt
+        # unexpected data or recreate folders after the account is ready.
+        for entry in folder.iterdir():
+            if entry.name not in self.initial_folders:
+                raise ValueError('Uncommitted home contains data; retain for recovery')
+            private_directory(entry)
+            if any(entry.iterdir()):raise ValueError('Uncommitted home contains data; retain for recovery')
+        phase('directory-created')
+        _, _, entries = self._usage(clean_staging=True)
+        missing = [name for name in self.initial_folders if not (folder/name).exists()]
+        if entries + len(missing) > self.total_entries:raise Denied('Storage entry quota exceeded')
+        for name in missing:
+            (folder/name).mkdir(mode=0o700)
+            self._sync_directory(folder)
+            phase('starter-folder-created')
+
+    def home_policy(self, principal):
+        return self.db()
 
     def _authorized(self, db, principal, operation):
         home_id = self._identity(principal)
@@ -305,7 +318,7 @@ class UserStore:
 
     def read(self, principal, path, *, maximum_bytes=None):
         maximum = self.per_user_bytes if maximum_bytes is None else integer(maximum_bytes, 1, self.per_user_bytes)
-        with self.lock(), self.db() as db:
+        with self.lock(), self.home_policy(principal) as db:
             home = self._authorized(db, principal, 'read')
             parent = fd = None
             try:
@@ -321,7 +334,7 @@ class UserStore:
     def file_identity(self,principal,path,*,maximum_bytes):
         """Authorize and identify the current path without hashing its contents."""
         maximum=integer(maximum_bytes,1,self.per_user_bytes)
-        with self.lock(),self.db() as db:
+        with self.lock(),self.home_policy(principal) as db:
             home=self._authorized(db,principal,'read');parent=fd=None
             try:
                 parent,name=self._parent(home,path)
@@ -341,7 +354,7 @@ class UserStore:
         The client checks the digest if a local operator changes bytes in place.
         """
         maximum=integer(maximum_bytes,1,self.per_user_bytes)
-        with self.lock(),self.db() as db:
+        with self.lock(),self.home_policy(principal) as db:
             home=self._authorized(db,principal,'read');parent=fd=None
             try:
                 parent,name=self._parent(home,path)
@@ -374,7 +387,7 @@ class UserStore:
         if sum(len(path.encode('utf-8')) for path in paths)>8192:raise Denied('Batch paths are too large')
         result=[];remaining=maximum_total_bytes
         for path in paths:
-            with self.lock(),self.db() as db:
+            with self.lock(),self.home_policy(principal) as db:
                 home=self._authorized(db,principal,'read');parent=fd=None
                 try:
                     try:
@@ -401,7 +414,7 @@ class UserStore:
         return result
 
     def list(self, principal, path=''):
-        with self.lock(), self.db() as db:
+        with self.lock(), self.home_policy(principal) as db:
             fd = self._authorized(db, principal, 'list')
             try:
                 for name in parts(path):
@@ -452,7 +465,7 @@ class UserStore:
         """
         maximum_total_bytes=integer(maximum_total_bytes,1,32*1024*1024)
         maximum_files=integer(maximum_files,1,64)
-        with self.lock(),self.db() as db:
+        with self.lock(),self.home_policy(principal) as db:
             home=self._authorized(db,principal,'read');os.close(home)
         result=self.inventory(principal)
         if not result['complete']:return result
@@ -518,7 +531,7 @@ class UserStore:
         if previous_sha256 is not None and (not isinstance(previous_sha256, str) or not re.fullmatch('[0-9a-f]{64}', previous_sha256)):
             raise Denied('Exact previous content hash required')
         home_id = registered(principal)
-        with self.lock(), self.db() as db:
+        with self.lock(), self.home_policy(principal) as db:
             home = self._authorized(db, principal, operation)
             parent = fd = old = None;temporary = None
             try:
@@ -568,7 +581,7 @@ class UserStore:
         if previous_sha256 is not None and (not isinstance(previous_sha256,str) or not re.fullmatch('[0-9a-f]{64}',previous_sha256)):
             raise Denied('Exact previous content hash required')
         home_id=registered(principal)
-        with self.lock(),self.db() as db:
+        with self.lock(),self.home_policy(principal) as db:
             home=self._authorized(db,principal,operation)
             parent=fd=old=None;temporary=None
             try:
@@ -610,7 +623,7 @@ class UserStore:
 
     @_guard_mutation
     def mkdir(self, principal, path):
-        with self.lock(), self.db() as db:
+        with self.lock(), self.home_policy(principal) as db:
             home = self._authorized(db, principal, 'mkdir');parent = None
             try:
                 parent, name = self._parent(home, path)
@@ -624,7 +637,7 @@ class UserStore:
     @_guard_mutation
     def delete(self, principal, path, *, previous_sha256=None):
         """Delete a version-matched file or an empty directory; never recursive."""
-        with self.lock(), self.db() as db:
+        with self.lock(), self.home_policy(principal) as db:
             home = self._authorized(db, principal, 'delete');parent = fd = None
             try:
                 parent, name = self._parent(home, path)
@@ -643,7 +656,7 @@ class UserStore:
     @_guard_mutation
     def rename(self, principal, source, destination, *, previous_sha256=None):
         """Rename a version-matched file; target must not exist."""
-        with self.lock(), self.db() as db:
+        with self.lock(), self.home_policy(principal) as db:
             home = self._authorized(db, principal, 'rename');parent = target = fd = None
             try:
                 parent, name = self._parent(home, source)
@@ -665,7 +678,7 @@ class UserStore:
     def folder_manifest(self, principal, path):
         """Return a bounded content manifest; no folder-move endpoint is exposed."""
         from .folder_manifest import folder_manifest
-        with self.lock(), self.db() as db:
+        with self.lock(), self.home_policy(principal) as db:
             home = self._authorized(db, principal, 'list')
             parent = fd = read_home = None
             try:
@@ -697,12 +710,12 @@ class UserStore:
                 raise ValueError()
         except (ValueError, AttributeError):
             raise Denied('Canonical operation identifier required') from None
-        with self.lock(), self.db() as db:
-            home = self._authorized(db, principal, 'rename')
+        with self.lock(), self.home_policy(principal) as policy, self.db() as db:
+            home = self._authorized(policy, principal, 'rename')
             src_parent = dst_parent = read_home = list_home = tree = None
             try:
-                read_home = self._authorized(db, principal, 'read')
-                list_home = self._authorized(db, principal, 'list')
+                read_home = self._authorized(policy, principal, 'read')
+                list_home = self._authorized(policy, principal, 'list')
                 db.execute('PRAGMA synchronous=FULL')
                 db.execute("CREATE TABLE IF NOT EXISTS folder_move_receipts (subject TEXT NOT NULL, operation_id TEXT NOT NULL, source TEXT NOT NULL, destination TEXT NOT NULL, manifest_sha256 TEXT NOT NULL, device TEXT NOT NULL, inode TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('prepared','done')), marker TEXT NOT NULL, PRIMARY KEY(subject,operation_id))")
                 row = db.execute('SELECT source,destination,manifest_sha256,device,inode,state,marker FROM folder_move_receipts WHERE subject=? AND operation_id=?', (principal.sub, operation_id)).fetchone()
@@ -832,10 +845,10 @@ class UserStore:
         """
         from .folder_manifest import folder_manifest
         marker_name = 'user.codiserver.folder_move'
-        with self.lock(), self.db() as db:
-            home = self._authorized(db,principal,'rename');read_home=list_home=parent=tree=None
+        with self.lock(), self.home_policy(principal) as policy, self.db() as db:
+            home = self._authorized(policy,principal,'rename');read_home=list_home=parent=tree=None
             try:
-                read_home=self._authorized(db,principal,'read');list_home=self._authorized(db,principal,'list')
+                read_home=self._authorized(policy,principal,'read');list_home=self._authorized(policy,principal,'list')
                 parent,name=self._parent(home,path)
                 tree=os.open(name,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC,dir_fd=parent)
                 info=os.fstat(tree);digest=folder_manifest(tree)[1]
@@ -876,10 +889,10 @@ class UserStore:
         if inspection['receipt'] is not False or type(inspection['present']) is not bool or inspection['cleanup'] not in ('none','pending'):
             raise Denied('Marker is not an inspected orphan')
         marker_name='user.codiserver.folder_move'
-        with self.lock(), self.db() as db:
-            home=self._authorized(db,principal,'rename');read_home=list_home=parent=tree=None
+        with self.lock(), self.home_policy(principal) as policy, self.db() as db:
+            home=self._authorized(policy,principal,'rename');read_home=list_home=parent=tree=None
             try:
-                read_home=self._authorized(db,principal,'read');list_home=self._authorized(db,principal,'list')
+                read_home=self._authorized(policy,principal,'read');list_home=self._authorized(policy,principal,'list')
                 parent,name=self._parent(home,path);tree=os.open(name,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC,dir_fd=parent)
                 info=os.fstat(tree)
                 if (str(info.st_dev),str(info.st_ino))!=(device,inode) or folder_manifest(tree)[1]!=digest:raise Conflict('Folder changed after inspection; inspect it again')
@@ -947,7 +960,7 @@ class UserStore:
         if not names or len(names) > 16 or not isinstance(previous_sha256, str) or not re.fullmatch('[0-9a-f]{64}', previous_sha256):
             raise Denied('Exact document path and version required')
         # Require both privileges even for a retry of a previously accepted job.
-        with self.lock(), self.db() as acl:
+        with self.lock(), self.home_policy(principal) as acl:
             for operation in ['read', 'create']:
                 os.close(self._authorized(acl, principal, operation))
         operation_id = hashlib.sha256(json.dumps(['word-count/1', principal.sub, path, previous_sha256], separators=(',', ':')).encode()).hexdigest()
@@ -1001,7 +1014,7 @@ class UserStore:
                 if row[:3] != (principal.sub, path, previous_sha256) or hashlib.sha256(row[4]).hexdigest() != row[5]:
                     raise Denied('Document operation record mismatch')
                 # Check the current ACL again before returning an old completion.
-                with self.lock(), self.db() as acl:
+                with self.lock(), self.home_policy(principal) as acl:
                     for operation in ['read', 'create']:
                         os.close(self._authorized(acl, principal, operation))
                 try:

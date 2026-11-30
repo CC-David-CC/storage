@@ -1,0 +1,52 @@
+-- A test-only actor in a transaction that rolls back in its entirety.
+BEGIN;
+SELECT 'user:' || gen_random_uuid() AS subject, gen_random_uuid() AS sid \gset
+INSERT INTO webos_identity.account(subject,username,password_hash,created)
+  VALUES(:'subject','qa'||left(replace(substr(:'subject',6),'-',''),24),'synthetic-unusable-hash',0);
+INSERT INTO webos_identity.registered_session(token_digest,sid,subject,account_generation,deadline,key_x,key_y)
+  VALUES(replace(:'sid','-','')||repeat('a',11),:'sid',:'subject',0,
+         extract(epoch FROM clock_timestamp())::bigint+300,repeat('a',43),repeat('b',43));
+CREATE FUNCTION pg_temp.require(result boolean, label text) RETURNS void LANGUAGE plpgsql AS $proof$
+BEGIN
+    IF result IS DISTINCT FROM true THEN RAISE EXCEPTION 'Failure: %',label; END IF;
+END;
+$proof$;
+SET LOCAL ROLE :"files_role";
+SELECT pg_temp.require(row_security_active('webos_files.home') AND row_security_active('webos_files.home_permission'),
+                       'actual runtime enforces RLS');
+SELECT set_config('webos_files.subject',:'subject',true), set_config('webos_files.session',:'sid',true),
+       set_config('webos_files.key_x',repeat('a',43),true), set_config('webos_files.key_y',repeat('b',43),true) \g /dev/null
+SELECT pg_temp.require(webos_files.open_home()='pending', 'new reservation');
+SELECT pg_temp.require(webos_files.open_home()='pending' AND NOT webos_files.permits('read'), 'pending retry');
+SELECT webos_files.finish_home();
+SELECT pg_temp.require(webos_files.open_home()='ready' AND webos_files.permits('read'), 'ready grants');
+SELECT pg_temp.require((SELECT count(*)=7 FROM webos_files.home_permission), 'initial grants isolated');
+DO $test$
+BEGIN
+    BEGIN
+        PERFORM webos_files.finish_home(); RAISE EXCEPTION 'Ready home unexpectedly reinitialized';
+    EXCEPTION WHEN insufficient_privilege THEN NULL; END;
+    PERFORM set_config('webos_files.key_x',repeat('c',43),true);
+    BEGIN
+        PERFORM webos_files.permits('read'); RAISE EXCEPTION 'Wrong session key accepted';
+    EXCEPTION WHEN insufficient_privilege THEN NULL; END;
+    PERFORM set_config('webos_files.key_x',repeat('a',43),true);
+END;
+$test$;
+RESET ROLE;
+UPDATE webos_files.home_permission SET allowed=false WHERE subject=:'subject' AND operation='replace';
+SET LOCAL ROLE :"files_role";
+SELECT pg_temp.require(NOT webos_files.permits('replace') AND webos_files.permits('read'), 'independent permission');
+RESET ROLE;
+DELETE FROM webos_identity.registered_session WHERE sid=:'sid';
+SET LOCAL ROLE :"files_role";
+DO $test$
+BEGIN
+    BEGIN
+        PERFORM webos_files.open_home(); RAISE EXCEPTION 'Logged-out session accepted';
+    EXCEPTION WHEN insufficient_privilege THEN NULL; END;
+END;
+$test$;
+RESET ROLE;
+ROLLBACK;
+\echo Gateway role provisioning, key binding, revocation and logout passed

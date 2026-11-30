@@ -23,7 +23,7 @@ def copy_rows(table, rows):
     return 'COPY ' + table + ' FROM STDIN WITH (FORMAT csv);\n' + out.getvalue() + '\\.\n'
 
 
-def run(source, database):
+def run(source, database, *, volume=None):
     with closing(sqlite3.connect(source.resolve(strict=True).as_uri() + '?mode=ro', uri=True)) as old:
         old.execute('BEGIN')
         if old.execute('PRAGMA integrity_check').fetchall() != [('ok',)] or old.execute('PRAGMA foreign_key_check').fetchall():
@@ -69,9 +69,29 @@ BEGIN
     END IF;
 END;
 $compare$;
-COMMIT;
 """
-    subprocess.run(['psql','-Xq','-v','ON_ERROR_STOP=1','--dbname',database], text=True, input=sql, check=True)
+    args = ['psql','-Xq','-v','ON_ERROR_STOP=1','--dbname',database]
+    if volume:
+        for name, value in volume.items():
+            args.extend(['-v', name + '=' + str(value)])
+        sql += """
+LOCK TABLE webos_files.volume IN SHARE ROW EXCLUSIVE MODE;
+CREATE TEMP TABLE expected_volume ON COMMIT DROP AS SELECT :'id'::uuid AS id, :'capacity'::integer AS capacity,
+   :'origin' AS origin, :'thumbprint' AS thumbprint;
+INSERT INTO webos_files.volume(instance_id,maximum_homes) SELECT id,capacity FROM expected_volume
+   ON CONFLICT(singleton) DO NOTHING;
+DO $binding$
+BEGIN
+    IF NOT EXISTS(SELECT FROM expected_volume v JOIN webos_files.volume b
+         ON b.instance_id=v.id AND b.maximum_homes=v.capacity
+         JOIN webos_identity.authority a ON a.origin=v.origin AND a.key_thumbprint=v.thumbprint) THEN
+        RAISE EXCEPTION 'Checkpoint does not match the bound Files volume or issuer';
+    END IF;
+END;
+$binding$;
+"""
+    sql += 'COMMIT;\n'
+    subprocess.run(args, text=True, input=sql, check=True)
     print(json.dumps({'homes':len(homes), 'permissions':len(permissions), 'bidirectionalEquality':True}))
 
 

@@ -13,3 +13,6 @@ where = ["src"]
 
 [tool.setuptools.package-data]
 webos_storage = ["*.mjs", "vendor/js-sha256/*"]
+
+[project.optional-dependencies]
+postgres = ["psycopg[binary]==3.2.13"]
