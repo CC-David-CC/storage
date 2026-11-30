@@ -1,0 +1,206 @@
+"""SQL-authoritative personal file tree and content revisions for the signed Files gateway."""
+from contextlib import contextmanager
+import hashlib
+import io
+import os
+import re
+import tempfile
+import uuid
+
+import psycopg
+
+from .policy import Denied, integer, parts
+from .postgres_homes import PostgresHomeStore
+from .user_store import CommitUncertain, Conflict
+
+BLOCK = 1024 * 1024
+MAX_FILE = 128 * BLOCK
+
+
+class PostgresTreeStore(PostgresHomeStore):
+    metadata_version = 3
+    metadata_schema = ('CREATE TABLE metadata(version integer PRIMARY KEY CHECK(version=3))',
+                       PostgresHomeStore.metadata_schema[1],
+                       'CREATE TABLE tree_authority(epoch text PRIMARY KEY)')
+
+    def _initialize_metadata(self, local):
+        super()._initialize_metadata(local)
+        local.execute('INSERT INTO tree_authority VALUES(?)', (str(uuid.uuid4()),))
+
+    def _verify_home_backend(self, db, local, new_volume):
+        super()._verify_home_backend(db, local, new_volume)
+        epoch, = local.execute('SELECT epoch FROM tree_authority').fetchone()
+        if new_volume:
+            db.execute('SELECT webos_files.start_empty_tree(%s)', (epoch,))
+        if db.execute('SELECT epoch::text FROM webos_files.tree_authority').fetchall()!=[(epoch,)]:
+            raise ValueError('Retained file tree does not match its database checkpoint')
+        self.tree_epoch = epoch
+        limits=(self.per_user_bytes,self.per_user_entries,self.total_bytes,self.total_entries)
+        if db.execute('SELECT home_bytes,home_entries,total_bytes,total_entries FROM webos_files.tree_config').fetchall()!=[limits]:
+            raise ValueError('Gateway and database file quotas differ')
+
+    def _check_startup_files(self):
+        # The preceding volume can be retained offline. It is never an input to SQL reads.
+        return
+
+    def _authorized(self, db, principal, operation):
+        raise Denied('Filesystem-only maintenance requires the matching offline volume')
+
+    @contextmanager
+    def tree(self, principal):
+        try:
+            with self.home_policy(principal) as db:
+                db.execute("SELECT set_config('webos_files.tree_epoch',%s,true)", (self.tree_epoch,))
+                yield db
+        except psycopg.Error as exc:
+            if exc.sqlstate=='WF404':
+                raise FileNotFoundError('Account path missing') from exc
+            if exc.sqlstate in ('WF409','23505','23503','23514'):
+                raise Conflict('File changed or destination unavailable') from exc
+            if exc.sqlstate=='22023':
+                raise Denied('File content or path refused') from exc
+            raise
+
+    @contextmanager
+    def mutation(self, principal):
+        committing=False
+        try:
+            with self.tree(principal) as db:
+                yield db
+                committing=True
+        except Exception as exc:
+            if committing:
+                raise CommitUncertain('File commit outcome uncertain; check accepted revision') from exc
+            raise
+
+    def check_permissions(self, principal, operations):
+        with self.tree(principal) as db:
+            for op in operations:
+                if db.execute('SELECT webos_files.permits(%s)',(op,)).fetchone()!=(True,):
+                    raise Denied('Storage operation not permitted')
+
+    def ensure_user(self, principal, *, phase=lambda name: None):
+        home = self._identity(principal)
+        with self.tree(principal) as db:
+            # First access from concurrent Files windows must see the same initialized home.
+            db.execute('SELECT pg_advisory_xact_lock(4832,hashtext(%s))',(principal.sub,))
+            state,=db.execute('SELECT webos_files.open_home()').fetchone()
+            if state=='pending':
+                db.execute('SELECT webos_files.finish_tree_home(%s::text[])',(list(self.initial_folders),))
+        return {'subject':principal.sub,'storageId':home,'ready':True}
+
+    def list(self, principal, path=''):
+        with self.tree(principal) as db:
+            rows=db.execute('SELECT * FROM webos_files.list_directory(%s::text[])',(list(parts(path)),))
+            return [{'name':name,'directory':folder,'bytes':size} for name,folder,size in rows]
+
+    @staticmethod
+    def _info(db, names, limit):
+        row=db.execute('SELECT * FROM webos_files.file_info(%s::text[])',(names,)).fetchone()
+        if row[3]>limit:
+            raise Denied('File size limit exceeded')
+        return row
+
+    def file_identity(self, principal, path, *, maximum_bytes):
+        with self.tree(principal) as db:
+            item,version,digest,size=self._info(db,list(parts(path)),integer(maximum_bytes,1,self.per_user_bytes))
+        return item,version,size,digest
+
+    def version_batch(self, principal, paths, *, maximum_total_bytes=32*BLOCK):
+        remaining=integer(maximum_total_bytes,1,32*BLOCK)
+        if not isinstance(paths,list) or not 1<=len(paths)<=16 or any(not parts(path) for path in paths):
+            raise Denied('A bounded group of file paths is required')
+        if len(set(paths))!=len(paths) or sum(len(path.encode()) for path in paths)>8192:
+            raise Denied('Unique and bounded file paths required')
+        entries=[]
+        for path in paths:
+            try:
+                _,_,size,digest=self.file_identity(principal,path,maximum_bytes=min(MAX_FILE,self.per_user_bytes))
+            except FileNotFoundError:
+                size=None
+            if size is None or size>remaining:
+                entries.append({'path':path,'deferred':True})
+            else:
+                remaining-=size
+                entries.append({'path':path,'sha256':digest,'bytes':size})
+        return entries
+
+    def open_read_snapshot(self, principal, path, *, maximum_bytes):
+        names=list(parts(path))
+        with tempfile.TemporaryFile(mode='w+b',dir=self.state_root) as stream:
+            with self.tree(principal) as db:
+                item,version,digest,size=self._info(db,names,integer(maximum_bytes,1,self.per_user_bytes))
+                actual=hashlib.sha256()
+                for offset in range(0,size,BLOCK):
+                    amount=min(BLOCK,size-offset)
+                    block,=db.execute('SELECT webos_files.read_piece(%s,%s,%s,%s,%s)',(names,item,version,offset,amount)).fetchone()
+                    if len(block)!=amount: raise ValueError('Incomplete stored file')
+                    stream.write(block); actual.update(block)
+                if actual.hexdigest()!=digest: raise ValueError('Stored content differs from its accepted file digest')
+            stream.seek(0)
+            return os.dup(stream.fileno()),size,digest
+
+    def read(self, principal, path, *, maximum_bytes=None):
+        limit=self.per_user_bytes if maximum_bytes is None else maximum_bytes
+        fd,_,digest=self.open_read_snapshot(principal,path,maximum_bytes=limit)
+        with os.fdopen(fd,'rb') as stream:
+            return {'bytes':stream.read(),'sha256':digest}
+
+    def put(self, principal, path, data, *, previous_sha256=None, phase=lambda name: None):
+        if not isinstance(data,bytes):
+            raise Denied('File bytes required')
+        return self.put_stream(principal,path,io.BytesIO(data),len(data),hashlib.sha256(data).hexdigest(),
+                               previous_sha256=previous_sha256,phase=phase)
+
+    def put_stream(self, principal, path, stream, size, sha256, *, previous_sha256=None, phase=lambda name: None):
+        names=list(parts(path))
+        integer(size,0,min(self.per_user_bytes,MAX_FILE))
+        for digest in [sha256]+([] if previous_sha256 is None else [previous_sha256]):
+            if not isinstance(digest,str) or not re.fullmatch('[a-f0-9]{64}',digest):
+                raise Denied('Exact file digest required')
+        committing=False
+        try:
+            with self.tree(principal) as db:
+                op='create' if previous_sha256 is None else 'replace'
+                if db.execute('SELECT webos_files.permits(%s)',(op,)).fetchone()!=(True,):
+                    raise Denied('Storage operation not permitted')
+                # Keep client process memory bounded. Only the schema-checked SQL write publishes bytes.
+                db.execute('CREATE TEMP TABLE incoming(part integer PRIMARY KEY, bytes bytea NOT NULL) ON COMMIT DROP')
+                with db.cursor().copy('COPY pg_temp.incoming(part,bytes) FROM STDIN (FORMAT BINARY)') as copy:
+                    copy.set_types(['int4','bytea'])
+                    seen=index=0
+                    while seen<size:
+                        block=stream.read(min(BLOCK,size-seen))
+                        if not isinstance(block,bytes) or not block or len(block)>size-seen:
+                            raise Denied('Incomplete file upload')
+                        copy.write_row((index,block)); index+=1; seen+=len(block)
+                    if stream.read(1): raise Denied('Upload exceeded its declared size')
+                phase('staged')
+                # Serialize large bytea assembly across writers before evaluating the aggregate.
+                db.execute('SELECT pg_advisory_xact_lock(4831,0)')
+                _,_,accepted,length=db.execute("""
+                    SELECT * FROM webos_files.accept_file(%s,%s,
+                        (SELECT coalesce(string_agg(bytes,''::bytea ORDER BY part),''::bytea) FROM pg_temp.incoming),%s)
+                """,(names,previous_sha256,sha256)).fetchone()
+                if (accepted,length)!=(sha256,size): raise ValueError('Unconfirmed stored file')
+                committing=True
+            phase('committed')
+        except Exception as exc:
+            if committing: raise CommitUncertain('File commit outcome uncertain; check accepted revision') from exc
+            raise
+        return {'bytes':size,'sha256':accepted}
+
+    def mkdir(self, principal, path):
+        with self.mutation(principal) as db:
+            db.execute('SELECT webos_files.make_directory(%s::text[])',(list(parts(path)),))
+
+    def delete(self, principal, path, *, previous_sha256=None):
+        with self.mutation(principal) as db:
+            db.execute('SELECT webos_files.change_location(%s,%s,NULL)',(list(parts(path)),previous_sha256))
+
+    def rename(self, principal, source, destination, *, previous_sha256=None):
+        if not isinstance(previous_sha256,str) or not re.fullmatch('[0-9a-f]{64}',previous_sha256):
+            raise Conflict('Exact previous file revision required')
+        with self.mutation(principal) as db:
+            db.execute('SELECT webos_files.change_location(%s,%s,%s)',
+                       (list(parts(source)),previous_sha256,list(parts(destination))))

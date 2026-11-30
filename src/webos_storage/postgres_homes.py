@@ -48,8 +48,12 @@ class PostgresHomeStore(UserStore):
                 raise ValueError('Files database and gateway volume binding differ')
             super().__init__(state_root, data_root, **options)
             with self.db() as local:
-                if local.execute('SELECT singleton,id FROM home_volume').fetchall() != [(1,self.instance_id)]:
-                    raise ValueError('Retained Files volume does not match its gateway')
+                self._verify_home_backend(db, local, new_volume)
+
+    def _verify_home_backend(self, db, local, new_volume):
+        if local.execute('SELECT singleton,id FROM home_volume').fetchall() != [(1,self.instance_id)]:
+            raise ValueError('Retained Files volume does not match its gateway')
+
 
     def _initialize_metadata(self, db):
         super()._initialize_metadata(db)

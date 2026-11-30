@@ -102,30 +102,30 @@ class SnapshotCache:
         try:
             fd,size,actual=self.store.open_read_snapshot(principal,path,maximum_bytes=maximum)
             before=identity(os.fstat(fd))
-            if actual!=version or before!=current or size!=size_hint:raise Conflict('File version changed')
+            if actual!=version or size!=size_hint:raise Conflict('File version changed')
             snapshot=tempfile.TemporaryFile(mode='w+b',dir=self.temporary_directory);h=hashlib.sha256();offset=0
             while offset<size:
                 part=os.pread(fd,min(65536,size-offset),offset)
                 if not part:raise Denied('Snapshot truncated')
                 snapshot.write(part);h.update(part);offset+=len(part)
-            if h.hexdigest()!=version or identity(os.fstat(fd))!=before or self.store.file_identity(principal,path,maximum_bytes=maximum)!=before:raise Denied('File changed during snapshot')
+            if h.hexdigest()!=version or identity(os.fstat(fd))!=before or self.store.file_identity(principal,path,maximum_bytes=maximum)!=current:raise Denied('File changed during snapshot')
             snapshot.flush();description=manifest(snapshot.fileno(),size,version)
-            if self.store.file_identity(principal,path,maximum_bytes=maximum)!=before:raise Denied('File changed during snapshot')
+            if self.store.file_identity(principal,path,maximum_bytes=maximum)!=current:raise Denied('File changed during snapshot')
             with self.lock:
                 if self.closed:raise Denied('Snapshot cache closed')
                 if self._free_bytes()<self.minimum_free_bytes:raise Denied('Snapshot filesystem reserve reached')
                 item=self.entries.get(key)
                 if item:
-                    if item['identity']!=before:raise Conflict('File version changed')
-                    return self._lease(key,item),size,item['manifest'],before
-                item={'file':snapshot,'size':size,'manifest':description,'identity':before,'last':time.monotonic(),'users':0}
+                    if item['identity']!=current:raise Conflict('File version changed')
+                    return self._lease(key,item),size,item['manifest'],current
+                item={'file':snapshot,'size':size,'manifest':description,'identity':current,'last':time.monotonic(),'users':0}
                 # Duplicate first, so an OS descriptor failure cannot strand a cache entry.
                 duplicate=os.dup(snapshot.fileno())
                 try:lease=SnapshotLease(self,key,item,duplicate)
                 except BaseException:
                     os.close(duplicate);raise
                 item['users']=1;self.entries[key]=item;self.bytes+=size;snapshot=None
-                return lease,size,description,before
+                return lease,size,description,current
         finally:
             try:
                 if fd is not None:os.close(fd)

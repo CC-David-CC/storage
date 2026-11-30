@@ -141,7 +141,10 @@ class UserStore:
             private_directory(self.users_path)
             # Only transaction staging files are removed. Committed file names
             # are never recreated, replaced or repaired during startup.
-            self._usage(clean_staging=True)
+            self._check_startup_files()
+
+    def _check_startup_files(self):
+        self._usage(clean_staging=True)
 
     def _initialize_metadata(self, db):
         db.execute('INSERT INTO metadata VALUES(?)', (self.metadata_version,))
@@ -262,6 +265,11 @@ class UserStore:
 
     def home_policy(self, principal):
         return self.db()
+
+    def check_permissions(self, principal, operations):
+        with self.lock(), self.home_policy(principal) as db:
+            for operation in operations:
+                os.close(self._authorized(db, principal, operation))
 
     def _authorized(self, db, principal, operation):
         home_id = self._identity(principal)
@@ -465,8 +473,7 @@ class UserStore:
         """
         maximum_total_bytes=integer(maximum_total_bytes,1,32*1024*1024)
         maximum_files=integer(maximum_files,1,64)
-        with self.lock(),self.home_policy(principal) as db:
-            home=self._authorized(db,principal,'read');os.close(home)
+        self.check_permissions(principal, ['read'])
         result=self.inventory(principal)
         if not result['complete']:return result
         files=[entry for entry in result['entries'] if not entry['directory']][:maximum_files]
@@ -960,9 +967,7 @@ class UserStore:
         if not names or len(names) > 16 or not isinstance(previous_sha256, str) or not re.fullmatch('[0-9a-f]{64}', previous_sha256):
             raise Denied('Exact document path and version required')
         # Require both privileges even for a retry of a previously accepted job.
-        with self.lock(), self.home_policy(principal) as acl:
-            for operation in ['read', 'create']:
-                os.close(self._authorized(acl, principal, operation))
+        self.check_permissions(principal, ['read','create'])
         operation_id = hashlib.sha256(json.dumps(['word-count/1', principal.sub, path, previous_sha256], separators=(',', ':')).encode()).hexdigest()
         # A separate ledger does not change the permission schema or login DB.
         lock_path = self.state_root / '.document-operations.lock'
@@ -1014,9 +1019,7 @@ class UserStore:
                 if row[:3] != (principal.sub, path, previous_sha256) or hashlib.sha256(row[4]).hexdigest() != row[5]:
                     raise Denied('Document operation record mismatch')
                 # Check the current ACL again before returning an old completion.
-                with self.lock(), self.home_policy(principal) as acl:
-                    for operation in ['read', 'create']:
-                        os.close(self._authorized(acl, principal, operation))
+                self.check_permissions(principal, ['read','create'])
                 try:
                     existing = self.read(principal, row[3])
                 except FileNotFoundError:

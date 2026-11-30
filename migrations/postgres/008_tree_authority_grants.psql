@@ -1,0 +1,4 @@
+BEGIN;
+GRANT SELECT ON webos_files.tree_authority TO :"files_role";
+GRANT EXECUTE ON FUNCTION webos_files.start_empty_tree(uuid) TO :"files_role";
+COMMIT;

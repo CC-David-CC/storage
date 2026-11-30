@@ -1,0 +1,9 @@
+BEGIN;
+GRANT SELECT ON webos_files.tree_config,webos_files.item,webos_files.location,webos_files.revision TO :"files_role";
+GRANT EXECUTE ON FUNCTION webos_files.list_directory(text[]),webos_files.file_info(text[]),
+ webos_files.read_piece(text[],uuid,bigint,integer,integer),webos_files.accept_file(text[],text,bytea,text),
+ webos_files.make_directory(text[]),webos_files.change_location(text[],text,text[]),
+ webos_files.finish_tree_home(text[]) TO :"files_role";
+-- Large uploads stage bounded chunks in a transaction-private table before assembly.
+SELECT format('GRANT TEMP ON DATABASE %I TO %I',current_database(),:'files_role') \gexec
+COMMIT;
