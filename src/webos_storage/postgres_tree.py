@@ -19,6 +19,7 @@ MAX_FILE = 128 * BLOCK
 
 class PostgresTreeStore(PostgresHomeStore):
     native_project_reader = None
+    on_project_activity = None
     supports_accepted_revisions = True
     metadata_version = 3
     metadata_schema = ('CREATE TABLE metadata(version integer PRIMARY KEY CHECK(version=3))',
@@ -92,6 +93,8 @@ class PostgresTreeStore(PostgresHomeStore):
             state,=db.execute('SELECT webos_files.open_home()').fetchone()
             if state=='pending':
                 db.execute('SELECT webos_files.finish_tree_home(%s::text[])',(list(self.initial_folders),))
+        if self.on_project_activity:
+            self.on_project_activity(principal)
         return {'subject':principal.sub,'storageId':home,'ready':True}
 
     def list(self, principal, path=''):
@@ -224,6 +227,8 @@ class PostgresTreeStore(PostgresHomeStore):
         except Exception as exc:
             if committing: raise CommitUncertain('File commit outcome uncertain; check accepted revision') from exc
             raise
+        if self.on_project_activity:
+            self.on_project_activity(principal)
         return {'bytes':size,'sha256':accepted,'acceptedRevision':f'{item}.{ordinal}'}
 
     def mkdir(self, principal, path):
