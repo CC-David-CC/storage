@@ -98,3 +98,16 @@ Run `tests/postgres_app_previews.psql` with `files_role` set to the actual
 restricted gateway role to exercise per-app isolation, withdrawal and logout.
 
 Migration 025 lets an owning app bind a versioned Files item to its existing account preview. Its key is the immutable Files subject and item ID. The app enrollment remains a separate fact keyed by app and subject. The writer checks enrollment before returning an identical-byte receipt and before applying a write, rename or deletion. Unbound items retain their existing revision rules. The first consumer is Surveys. Its personal Files test exercises an enrolled owner, a second account, unchanged and changed bytes, stale ordinals and revocation using the non-owner Files role.
+## Document operations
+
+Migration 031 stores completed word-count receipts in PostgreSQL. The account
+subject and operation ID key each receipt. The receipt references the exact
+input and output revisions. Report bytes are stored once through the existing
+Files write path. Permissions, capacity, output publication and receipt run
+in one transaction. A retry returns the same report while its saved content
+is still present. A changed or removed destination produces a conflict.
+
+Check the preceding volume for \`document-operations.sqlite3\` before enabling
+the PostgreSQL runtime. The runtime refuses word-count retries if that ledger
+is present. Reconcile its historical receipts and any externally published
+output before moving authority. Existing file reads remain available.

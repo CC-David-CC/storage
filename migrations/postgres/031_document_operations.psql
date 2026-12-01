@@ -1,0 +1,111 @@
+BEGIN;
+
+-- A completed operation points to the input and output revisions. The output
+-- already has one copy in the normal Files content store.
+CREATE TABLE webos_files.word_report (
+    subject text NOT NULL,
+    operation_id text NOT NULL CHECK (operation_id ~ '^[0-9a-f]{64}$'),
+    source_path text[] NOT NULL CHECK (cardinality(source_path) BETWEEN 1 AND 16),
+    source_id uuid NOT NULL,
+    source_ordinal bigint NOT NULL,
+    output_path text[] NOT NULL CHECK (cardinality(output_path) BETWEEN 1 AND 16),
+    output_id uuid NOT NULL,
+    output_ordinal bigint NOT NULL,
+    PRIMARY KEY (subject, operation_id),
+    FOREIGN KEY (subject, source_id, source_ordinal) REFERENCES webos_files.revision,
+    FOREIGN KEY (subject, output_id, output_ordinal) REFERENCES webos_files.revision
+);
+ALTER TABLE webos_files.word_report ENABLE ROW LEVEL SECURITY;
+
+CREATE FUNCTION webos_files.find_word_report(operation text, names text[], previous_digest text)
+RETURNS TABLE(path text[], digest text, bytes bigint)
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE owner_id text := webos_files.actor_for('read');
+DECLARE saved webos_files.word_report;
+DECLARE entry webos_files.current_entry;
+DECLARE source_digest text;
+DECLARE report_digest text;
+BEGIN
+    PERFORM webos_files.actor_for('create');
+    IF operation IS NULL OR operation !~ '^[0-9a-f]{64}$' OR previous_digest IS NULL
+        OR previous_digest !~ '^[0-9a-f]{64}$' OR coalesce(cardinality(names),0) NOT BETWEEN 1 AND 16 THEN
+        RAISE EXCEPTION 'Exact document path and version required' USING ERRCODE='22023';
+    END IF;
+    PERFORM pg_advisory_xact_lock(4831,0);
+    SELECT * INTO saved FROM webos_files.word_report WHERE subject=owner_id AND operation_id=operation;
+    IF NOT FOUND THEN
+        IF (SELECT count(*) FROM webos_files.word_report WHERE subject=owner_id)>=256
+            OR (SELECT count(*) FROM webos_files.word_report)>=10000 THEN
+            RAISE EXCEPTION 'Document operation record capacity reached' USING ERRCODE='22023';
+        END IF;
+        RETURN;
+    END IF;
+    SELECT r.digest INTO STRICT source_digest FROM webos_files.revision r
+        WHERE (r.subject,r.id,r.ordinal)=(owner_id,saved.source_id,saved.source_ordinal);
+    IF saved.source_path IS DISTINCT FROM names OR source_digest IS DISTINCT FROM previous_digest THEN
+        RAISE EXCEPTION 'Document operation record mismatch' USING ERRCODE='22023';
+    END IF;
+    SELECT r.digest INTO STRICT report_digest FROM webos_files.revision r
+        WHERE (r.subject,r.id,r.ordinal)=(owner_id,saved.output_id,saved.output_ordinal);
+    BEGIN
+        SELECT * INTO entry FROM webos_files.find_entry(owner_id,saved.output_path);
+    EXCEPTION WHEN SQLSTATE 'WF404' THEN
+        entry := NULL;
+    END;
+    IF entry.id IS NULL THEN
+        RAISE EXCEPTION 'The saved report was removed' USING ERRCODE='WF409';
+    END IF;
+    IF entry.digest IS DISTINCT FROM report_digest THEN
+        RAISE EXCEPTION 'Report destination changed' USING ERRCODE='WF409';
+    END IF;
+    RETURN QUERY SELECT saved.output_path, entry.digest, entry.size;
+END;
+$$;
+
+CREATE FUNCTION webos_files.publish_word_report(operation text, names text[], previous_digest text,
+    source_item uuid, source_version bigint, destination text[], body bytea)
+RETURNS TABLE(path text[], digest text, bytes bigint)
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE replay record;
+DECLARE owner_id text := webos_files.actor_for('read');
+DECLARE source webos_files.current_entry;
+DECLARE output webos_files.current_entry;
+DECLARE report_digest text := encode(sha256(body),'hex');
+DECLARE published record;
+BEGIN
+    SELECT * INTO replay FROM webos_files.find_word_report(operation,names,previous_digest);
+    IF FOUND THEN
+        RETURN QUERY SELECT replay.path,replay.digest,replay.bytes;
+        RETURN;
+    END IF;
+    IF body IS NULL OR octet_length(body) NOT BETWEEN 1 AND 8192
+        OR cardinality(destination) IS DISTINCT FROM cardinality(names)
+        OR destination[1:cardinality(destination)-1] IS DISTINCT FROM names[1:cardinality(names)-1]
+        OR right(destination[cardinality(destination)],32) IS DISTINCT FROM '.word-count-'||left(operation,16)||'.txt' THEN
+        RAISE EXCEPTION 'Invalid word report output' USING ERRCODE='22023';
+    END IF;
+    SELECT * INTO source FROM webos_files.find_entry(owner_id,names);
+    IF source.id IS NULL OR source.directory OR source.size>1048576 OR (source.id,source.ordinal,source.digest)
+        IS DISTINCT FROM (source_item,source_version,previous_digest) THEN
+        RAISE EXCEPTION 'Document changed; reload before generating a report' USING ERRCODE='WF409';
+    END IF;
+    SELECT * INTO output FROM webos_files.find_entry(owner_id,destination);
+    IF output.id IS NULL THEN
+        SELECT * INTO STRICT published FROM webos_files.accept_file(destination,NULL,body,report_digest);
+        output.id := published.id;
+        output.ordinal := published.ordinal;
+    ELSIF output.digest IS DISTINCT FROM report_digest THEN
+        RAISE EXCEPTION 'Report destination changed' USING ERRCODE='WF409';
+    END IF;
+    INSERT INTO webos_files.word_report VALUES
+        (owner_id,operation,names,source_item,source_version,destination,output.id,output.ordinal);
+    RETURN QUERY SELECT destination,report_digest,octet_length(body)::bigint;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION webos_files.find_word_report(text,text[],text),
+    webos_files.publish_word_report(text,text[],text,uuid,bigint,text[],bytea) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION webos_files.find_word_report(text,text[],text),
+    webos_files.publish_word_report(text,text[],text,uuid,bigint,text[],bytea) TO :"storage_role";
+
+COMMIT;

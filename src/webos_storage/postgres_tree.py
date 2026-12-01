@@ -11,7 +11,7 @@ import psycopg
 
 from .policy import Denied, integer, parts
 from .postgres_homes import PostgresHomeStore
-from .user_store import CommitUncertain, Conflict
+from .user_store import CommitUncertain, Conflict, _guard_mutation, _mark_mutated, _word_count_input, _word_count_output
 
 BLOCK = 1024 * 1024
 MAX_FILE = 128 * BLOCK
@@ -149,47 +149,82 @@ class PostgresTreeStore(PostgresHomeStore):
         names=list(parts(path))
         with tempfile.TemporaryFile(mode='w+b',dir=self.state_root) as stream:
             with self.tree(principal) as db:
-                item,version,digest,size=self._info(db,names,integer(maximum_bytes,1,self.per_user_bytes))
-                actual=hashlib.sha256()
-                generated = None
-                if self.generated_projects:
-                    generated, = db.execute('SELECT webos_files.open_generated(%s,%s,%s)',
-                                            (names,item,version)).fetchone()
-                if generated is None:
-                    for offset in range(0,size,BLOCK):
-                        amount=min(BLOCK,size-offset)
-                        block,=db.execute('SELECT webos_files.read_piece(%s,%s,%s,%s,%s)',(names,item,version,offset,amount)).fetchone()
-                        if len(block)!=amount: raise ValueError('Incomplete stored file')
-                        stream.write(block); actual.update(block)
-                else:
-                    if len(generated) != size:
-                        raise ValueError('Incomplete generated project')
-                    stream.write(generated)
-                    actual.update(generated)
-                if actual.hexdigest()!=digest: raise ValueError('Stored content differs from its accepted file digest')
-                if generated is None and self.native_project_reader is not None:
-                    model = self.native_project_reader(db, names, item, version)
-                    if model is not None:
-                        from .json_wire import emit_json
-                        stream.seek(0)
-                        template = stream.read()
-                        stream.seek(0)
-                        stream.truncate()
-                        rendered = hashlib.sha256()
-                        def write(block):
-                            stream.write(block)
-                            rendered.update(block)
-                        emit_json(model, template, write)
-                        if stream.tell() != size or rendered.hexdigest() != digest:
-                            raise ValueError('Reconstructed project differs from its accepted revision')
+                item,version,digest,size=self._copy_revision(db,names,stream,maximum_bytes)
             stream.seek(0)
             return os.dup(stream.fileno()),size,digest,f'{item}.{version}'
+
+    def _copy_revision(self, db, names, stream, maximum_bytes):
+        item,version,digest,size=self._info(db,names,integer(maximum_bytes,1,self.per_user_bytes))
+        actual=hashlib.sha256()
+        generated = None
+        if self.generated_projects:
+            generated, = db.execute('SELECT webos_files.open_generated(%s,%s,%s)',
+                                    (names,item,version)).fetchone()
+        if generated is None:
+            for offset in range(0,size,BLOCK):
+                amount=min(BLOCK,size-offset)
+                block,=db.execute('SELECT webos_files.read_piece(%s,%s,%s,%s,%s)',(names,item,version,offset,amount)).fetchone()
+                if len(block)!=amount: raise ValueError('Incomplete stored file')
+                stream.write(block); actual.update(block)
+        else:
+            if len(generated) != size:
+                raise ValueError('Incomplete generated project')
+            stream.write(generated)
+            actual.update(generated)
+        if actual.hexdigest()!=digest: raise ValueError('Stored content differs from its accepted file digest')
+        if generated is None and self.native_project_reader is not None:
+            model = self.native_project_reader(db, names, item, version)
+            if model is not None:
+                from .json_wire import emit_json
+                stream.seek(0)
+                template = stream.read()
+                stream.seek(0)
+                stream.truncate()
+                rendered = hashlib.sha256()
+                def write(block):
+                    stream.write(block)
+                    rendered.update(block)
+                emit_json(model, template, write)
+                if stream.tell() != size or rendered.hexdigest() != digest:
+                    raise ValueError('Reconstructed project differs from its accepted revision')
+        return item,version,digest,size
 
     def read(self, principal, path, *, maximum_bytes=None):
         limit=self.per_user_bytes if maximum_bytes is None else maximum_bytes
         fd,_,digest,revision=self.open_revision_snapshot(principal,path,maximum_bytes=limit)
         with os.fdopen(fd,'rb') as stream:
             return {'bytes':stream.read(),'sha256':digest,'acceptedRevision':revision}
+
+    @_guard_mutation
+    def word_count(self, principal, path, previous_sha256, *, phase=lambda name: None):
+        self._identity(principal)
+        names, operation = _word_count_input(principal.sub, path, previous_sha256)
+        legacy = self.state_root/'document-operations.sqlite3'
+        if legacy.exists() or legacy.is_symlink():
+            raise Conflict('Retained word-count receipts require migration before retrying')
+        with self.mutation(principal) as db:
+            arguments = (operation, names, previous_sha256)
+            result = db.execute('SELECT * FROM webos_files.find_word_report(%s,%s,%s)', arguments).fetchone()
+            fresh = result is None
+            if fresh:
+                with io.BytesIO() as document:
+                    item, version, digest, _ = self._copy_revision(db, names, document, min(BLOCK, self.per_user_bytes))
+                    if digest != previous_sha256:
+                        raise Conflict('Document changed; reload before generating a report')
+                    output, report = _word_count_output(names, operation, digest, document.getvalue())
+                phase('accepted')
+                result = db.execute('SELECT * FROM webos_files.publish_word_report(%s,%s,%s,%s,%s,%s,%s)',
+                                    (*arguments, item, version, list(parts(output)), report)).fetchone()
+                phase('published')
+        if fresh:
+            _mark_mutated()
+            phase('completed')
+            if self.on_project_activity:
+                self.on_project_activity(principal)
+        destination, digest, size = result
+        return {'status': 'completed', 'operation': 'word-count', 'operationId': operation,
+                'sourcePath': path, 'sourceSHA256': previous_sha256, 'path': '/'.join(destination),
+                'sha256': digest, 'bytes': size}
 
     def put(self, principal, path, data, *, previous_sha256=None, previous_revision=None, phase=lambda name: None):
         if not isinstance(data,bytes):
