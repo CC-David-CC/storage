@@ -1,0 +1,282 @@
+BEGIN;
+
+-- Files and app catalog locations are selectors for the same immutable team
+-- project, membership, command grants and contribution audit trail.
+CREATE FUNCTION webos_teams.current_document(app text,names text[],catalog_id uuid)
+RETURNS TABLE(id uuid,ordinal bigint,digest text,size bigint,catalog boolean,codec text)
+LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.actor_for('read');
+BEGIN
+    IF catalog_id IS NULL THEN
+        RETURN QUERY SELECT f.id,f.ordinal,f.digest,f.size,false,NULL::text FROM webos_files.file_info(names) f;
+    ELSE
+        RETURN QUERY SELECT p.id,p.ordinal,p.digest,p.size,true,p.codec
+            FROM webos_files.current_app_project p JOIN webos_files.project_codec c USING(codec)
+            WHERE (p.subject,p.id,c.app)=(who,catalog_id,current_document.app);
+        IF NOT FOUND THEN RAISE EXCEPTION 'Project unavailable' USING ERRCODE='WF404'; END IF;
+    END IF;
+END;
+$$;
+
+CREATE FUNCTION webos_teams.share_document_revision(app text,team uuid,names text[],catalog_id uuid,expected text,worker_id text,permission text) RETURNS uuid
+LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_teams.document_actor(app,'replace'); file record; target uuid; key text;
+BEGIN
+    IF permission IS NULL OR permission NOT IN ('read','edit','none') THEN RAISE EXCEPTION 'Invalid project permission' USING ERRCODE='22023'; END IF;
+    PERFORM pg_advisory_xact_lock(4831,0);
+    PERFORM webos_teams.manager(team);
+    SELECT * INTO STRICT file FROM webos_teams.current_document(app,names,catalog_id);
+    IF expected IS DISTINCT FROM file.id::text||'.'||file.ordinal::text THEN RAISE EXCEPTION 'Project changed' USING ERRCODE='WF409'; END IF;
+    IF permission='none' THEN
+        SELECT project INTO target FROM webos_teams.project WHERE (business,owner_subject,item,kind)=(team,who,file.id,app);
+        DELETE FROM webos_teams.project_grant g WHERE (g.business,g.project,g.subject)=(team,target,worker_id)
+            AND g.command IN (app||'.read-project',app||'.edit-project');
+        RETURN target;
+    END IF;
+    key:=webos_teams.native_key(app,who,file.id,file.ordinal);
+    IF key IS NULL THEN RAISE EXCEPTION 'Saved native project required' USING ERRCODE='22023'; END IF;
+    PERFORM FROM webos_identity.account a JOIN webos_files.app_preview v USING(subject) JOIN webos_teams.enrolled e USING(subject)
+        WHERE a.subject=worker_id AND v.app=share_document_revision.app AND NOT a.disabled FOR SHARE OF a,v,e;
+    IF NOT FOUND THEN RAISE EXCEPTION 'Worker unavailable' USING ERRCODE='42501'; END IF;
+    target:=CASE WHEN file.catalog THEN webos_teams.bind_app_project(team,file.id,expected,file.codec)
+                 ELSE webos_teams.bind_project(team,names,expected,app) END;
+    INSERT INTO webos_teams.shared_document VALUES(team,target,key) ON CONFLICT DO NOTHING;
+    IF NOT EXISTS(SELECT FROM webos_teams.shared_document s WHERE (s.business,s.project,s.document_key)=(team,target,key)) THEN
+        RAISE EXCEPTION 'File now contains a different project' USING ERRCODE='WF409'; END IF;
+    PERFORM webos_teams.set_grant(team,target,worker_id,app||'.read-project',true);
+    PERFORM webos_teams.set_grant(team,target,worker_id,app||'.edit-project',permission='edit');
+    RETURN target;
+END;
+$$;
+
+CREATE OR REPLACE VIEW webos_teams.document_location AS
+SELECT p.business,p.project,p.owner_subject,p.item,p.kind,e.name,e.ordinal,e.digest,e.size,s.document_key,e.catalog
+FROM webos_teams.shared_document s JOIN webos_teams.project p USING(business,project)
+JOIN (
+    SELECT subject,id,name,ordinal,digest,size,false AS catalog,NULL::text AS app FROM webos_files.current_entry
+    UNION ALL
+    SELECT p.subject,p.id,p.title,p.ordinal,p.digest,p.size,true,c.app
+      FROM webos_files.current_app_project p JOIN webos_files.project_codec c USING(codec)
+) e ON (e.subject,e.id)=(p.owner_subject,p.item) AND (NOT e.catalog OR e.app=p.kind)
+JOIN webos_files.app_preview v ON (v.subject,v.app)=(p.owner_subject,p.kind)
+JOIN webos_identity.account a ON a.subject=p.owner_subject AND NOT a.disabled
+JOIN webos_teams.enrolled en ON en.subject=p.owner_subject
+JOIN webos_teams.member m ON (m.business,m.subject,m.role)=(p.business,p.owner_subject,'manager')
+JOIN webos_files.home h ON h.subject=p.owner_subject AND h.enabled AND h.state='ready'
+JOIN webos_files.home_permission hp ON hp.subject=h.subject AND hp.operation='read' AND hp.allowed;
+
+CREATE FUNCTION webos_teams.document_sources(app text) RETURNS TABLE(business uuid,project uuid,name text,permission text,catalog boolean)
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_teams.document_actor(app,'read');
+BEGIN
+    RETURN QUERY SELECT f.business,f.project,f.name,
+        CASE WHEN EXISTS(SELECT FROM webos_teams.project_grant e WHERE (e.business,e.project,e.subject,e.command)=
+            (f.business,f.project,who,app||'.edit-project')) THEN 'edit' ELSE 'read' END,f.catalog
+        FROM webos_teams.document_location f JOIN webos_teams.project_grant g USING(business,project)
+        WHERE f.kind=app AND g.subject=who AND g.command=app||'.read-project'
+        AND webos_teams.native_key(app,f.owner_subject,f.item,f.ordinal)=f.document_key ORDER BY f.name,f.project;
+END;
+$$;
+
+CREATE FUNCTION webos_teams.document_revision_grants(app text,team uuid,names text[],catalog_id uuid) RETURNS TABLE(worker text,permission text)
+LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_teams.document_actor(app,'read'); f record;
+BEGIN
+    PERFORM webos_teams.manager(team);
+    SELECT * INTO STRICT f FROM webos_teams.current_document(app,names,catalog_id);
+    RETURN QUERY SELECT g.subject,CASE WHEN bool_or(g.command=app||'.edit-project') THEN 'edit' ELSE 'read' END
+        FROM webos_teams.project p JOIN webos_teams.project_grant g USING(business,project)
+        WHERE (p.business,p.owner_subject,p.item,p.kind)=(team,who,f.id,app)
+        AND g.command IN (app||'.read-project',app||'.edit-project')
+        GROUP BY g.subject HAVING bool_or(g.command=app||'.read-project') ORDER BY g.subject;
+END;
+$$;
+
+CREATE FUNCTION webos_teams.take_document_revision(app text,team uuid,target uuid,filename text,request_key uuid,to_catalog boolean) RETURNS uuid
+LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_teams.document_actor(app,'create'); f webos_teams.document_location; prior webos_teams.working_copy; copy_id uuid;
+BEGIN
+    IF request_key IS NULL OR filename IS NULL OR
+       (to_catalog AND (length(filename) NOT BETWEEN 1 AND 120 OR filename<>btrim(filename) OR filename ~ '[[:cntrl:]]')) OR
+       (NOT to_catalog AND (length(filename) NOT BETWEEN 1 AND 255 OR filename ~ '[/[:cntrl:]]' OR strpos(filename,chr(92))>0
+        OR NOT EXISTS(SELECT FROM webos_teams.document_format WHERE kind=app AND right(lower(filename),length(extension))=extension)))
+       THEN RAISE EXCEPTION 'Expected a working copy name' USING ERRCODE='22023'; END IF;
+    PERFORM pg_advisory_xact_lock(4831,0);
+    f:=webos_teams.assigned_document(app,team,target,'read');
+    IF f.catalog IS DISTINCT FROM to_catalog THEN
+        RAISE EXCEPTION 'Choose the matching working copy action' USING ERRCODE='22023';
+    END IF;
+    SELECT * INTO prior FROM webos_teams.working_copy w WHERE (w.worker,w.request_id)=(who,request_key);
+    IF FOUND THEN
+        IF (prior.business,prior.project,prior.original_name) IS DISTINCT FROM (team,target,filename) THEN RAISE EXCEPTION 'Copy request differs' USING ERRCODE='WF409'; END IF;
+        RETURN prior.item;
+    END IF;
+    IF to_catalog THEN
+        SELECT saved.id INTO STRICT copy_id FROM webos_files.app_project p,
+             LATERAL webos_files.save_app_project(p.codec,gen_random_uuid(),filename,NULL,
+                 webos_files.revision_bytes(f.owner_subject,f.item,f.ordinal)) saved
+             WHERE (p.subject,p.id)=(f.owner_subject,f.item);
+    ELSE
+        SELECT a.id INTO STRICT copy_id FROM webos_files.accept_file(ARRAY[filename],NULL,
+            webos_files.revision_bytes(f.owner_subject,f.item,f.ordinal),f.digest,NULL) a;
+    END IF;
+    INSERT INTO webos_teams.working_copy VALUES(who,copy_id,team,target,f.ordinal,request_key,filename);
+    RETURN copy_id;
+END;
+$$;
+
+CREATE FUNCTION webos_teams.document_working_copy(app text,names text[],catalog_id uuid) RETURNS TABLE(business uuid,project uuid,base_revision text,permission text,name text)
+LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_teams.document_actor(app,'read'); f record;
+BEGIN
+    SELECT * INTO STRICT f FROM webos_teams.current_document(app,names,catalog_id);
+    RETURN QUERY SELECT w.business,w.project,p.item::text||'.'||w.base_ordinal::text,t.permission,t.name
+        FROM webos_teams.working_copy w JOIN webos_teams.project p USING(business,project)
+        JOIN webos_teams.document_sources(app) t USING(business,project) WHERE (w.worker,w.item)=(who,f.id);
+END;
+$$;
+
+CREATE FUNCTION webos_teams.submit_document_revision(app text,team uuid,target uuid,names text[],catalog_id uuid,expected_local text,expected_base text) RETURNS text
+LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_teams.document_actor(app,'replace'); f webos_teams.document_location; local_file record;
+    copy webos_teams.working_copy; result_token text; submitted bigint; base_ref bigint; result_ref bigint; edition bigint;
+    spec webos_files.project_codec; body bytea; source_codec text; data jsonb; raw text;
+    saved_digest text; saved_size bigint; changed boolean;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    f:=webos_teams.assigned_document(app,team,target,'replace');
+    SELECT * INTO STRICT local_file FROM webos_teams.current_document(app,names,catalog_id);
+    SELECT * INTO copy FROM webos_teams.working_copy w WHERE (w.worker,w.item,w.business,w.project)=(who,local_file.id,team,target) FOR UPDATE;
+    IF NOT FOUND THEN RAISE EXCEPTION 'Your working copy is required' USING ERRCODE='42501'; END IF;
+    SELECT accepted.token INTO result_token FROM webos_teams.submission s
+        JOIN webos_exchange.revision_info src ON src.revision=s.proposed JOIN webos_exchange.revision_info base ON base.revision=s.base
+        JOIN webos_exchange.revision_info accepted ON accepted.revision=s.accepted
+        WHERE (src.subject,src.id,src.token)=(who,local_file.id,expected_local)
+        AND (base.subject,base.id,base.token)=(f.owner_subject,f.item,expected_base);
+    IF FOUND THEN RETURN result_token; END IF;
+    IF expected_local IS DISTINCT FROM local_file.id::text||'.'||local_file.ordinal::text
+        OR expected_base IS DISTINCT FROM f.item::text||'.'||copy.base_ordinal::text OR f.ordinal<>copy.base_ordinal
+        OR f.document_key IS DISTINCT FROM webos_teams.native_key(app,who,local_file.id,local_file.ordinal) THEN
+        RAISE EXCEPTION 'Project edition changed. Keep your working copy.' USING ERRCODE='WF409'; END IF;
+    submitted:=webos_exchange.reference(who,local_file.id,local_file.ordinal);
+    base_ref:=webos_exchange.reference(f.owner_subject,f.item,f.ordinal);
+    edition:=f.ordinal;
+    result_ref:=base_ref;
+    changed:=f.digest<>local_file.digest;
+    IF changed THEN
+        SELECT r.codec INTO STRICT source_codec FROM webos_files.revision r
+            WHERE (r.subject,r.id,r.ordinal)=(who,local_file.id,local_file.ordinal);
+        SELECT c.* INTO spec FROM webos_files.project_codec c WHERE c.codec=coalesce(
+            (SELECT r.codec FROM webos_files.revision r WHERE (r.subject,r.id,r.ordinal)=(f.owner_subject,f.item,f.ordinal)),
+            source_codec,
+            (SELECT x.codec FROM webos_files.project_extension x JOIN webos_teams.document_format d USING(extension)
+             WHERE d.kind=submit_document_revision.app));
+        IF spec.codec IS NOT NULL THEN
+            IF spec.app<>app THEN RAISE EXCEPTION 'Working copy belongs to another app' USING ERRCODE='22023'; END IF;
+            raw:=convert_from(webos_files.revision_bytes(who,local_file.id,local_file.ordinal),'UTF8');
+            IF NOT (raw IS JSON OBJECT WITH UNIQUE KEYS) THEN
+                RAISE EXCEPTION 'Expected a project object with unique keys' USING ERRCODE='22023'; END IF;
+            data:=raw::jsonb;
+            IF source_codec IS NULL THEN
+                changed:=convert_from(webos_files.revision_bytes(f.owner_subject,f.item,f.ordinal),'UTF8')::jsonb IS DISTINCT FROM data;
+            END IF;
+        END IF;
+    END IF;
+    IF changed THEN
+        edition:=edition+1;
+        SET CONSTRAINTS webos_exchange.file_revision_owner_subject_item_ordinal_fkey DEFERRED;
+        result_ref:=webos_exchange.reference(f.owner_subject,f.item,edition);
+    END IF;
+    INSERT INTO webos_teams.submission VALUES(submitted,base_ref,result_ref);
+    IF result_ref<>base_ref THEN
+        IF spec.codec IS NULL THEN
+            PERFORM webos_files.check_quota(f.owner_subject,local_file.size-f.size,0);
+            INSERT INTO webos_files.revision VALUES(f.owner_subject,f.item,edition,local_file.digest,who,clock_timestamp());
+        ELSE
+            body:=webos_files.write_generated(spec,f.owner_subject,f.item,edition,data);
+            saved_digest:=encode(sha256(body),'hex');
+            saved_size:=octet_length(body);
+            -- A generated proposal carries its canonical bytes. An earlier
+            -- opaque proposal must keep every fact when its wire form changes.
+            IF (source_codec IS NOT NULL AND (saved_digest,saved_size) IS DISTINCT FROM (local_file.digest,local_file.size))
+               OR (source_codec IS NULL AND convert_from(body,'UTF8')::jsonb IS DISTINCT FROM data) THEN
+                RAISE EXCEPTION 'Team revision differs from the submitted copy' USING ERRCODE='WF409';
+            END IF;
+            PERFORM webos_files.check_quota(f.owner_subject,saved_size-f.size,0);
+            IF NOT f.catalog THEN
+                INSERT INTO webos_files.preview_item VALUES(f.owner_subject,f.item,spec.app) ON CONFLICT DO NOTHING;
+                IF NOT EXISTS(SELECT FROM webos_files.preview_item p WHERE (p.subject,p.id,p.app)=(f.owner_subject,f.item,spec.app)) THEN
+                    RAISE EXCEPTION 'File belongs to another app' USING ERRCODE='22023'; END IF;
+            END IF;
+            INSERT INTO webos_files.revision(subject,id,ordinal,digest,actor,accepted_at,codec,export_size)
+                VALUES(f.owner_subject,f.item,edition,saved_digest,who,clock_timestamp(),spec.codec,saved_size);
+        END IF;
+        SET CONSTRAINTS webos_exchange.file_revision_owner_subject_item_ordinal_fkey IMMEDIATE;
+        IF f.document_key IS DISTINCT FROM webos_teams.native_key(app,f.owner_subject,f.item,edition) THEN
+            RAISE EXCEPTION 'Native project capture failed' USING ERRCODE='22023'; END IF;
+    END IF;
+    UPDATE webos_teams.working_copy SET base_ordinal=edition WHERE (worker,item)=(who,local_file.id);
+    RETURN f.item::text||'.'||edition::text;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION webos_teams.share_document(app text,team uuid,names text[],expected text,worker_id text,permission text) RETURNS uuid
+LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog AS $$
+    SELECT webos_teams.share_document_revision(app,team,names,NULL,expected,worker_id,permission)
+$$;
+CREATE FUNCTION webos_teams.share_app_document(app text,team uuid,item uuid,expected text,worker_id text,permission text) RETURNS uuid
+LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog AS $$
+    SELECT webos_teams.share_document_revision(app,team,NULL,item,expected,worker_id,permission)
+$$;
+CREATE OR REPLACE FUNCTION webos_teams.documents(app text) RETURNS TABLE(business uuid,project uuid,name text,permission text)
+LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog AS $$
+    SELECT s.business,s.project,s.name,s.permission FROM webos_teams.document_sources(app) s WHERE NOT s.catalog
+$$;
+CREATE OR REPLACE FUNCTION webos_teams.document_grants(app text,team uuid,names text[]) RETURNS TABLE(worker text,permission text)
+LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog AS $$
+    SELECT * FROM webos_teams.document_revision_grants(app,team,names,NULL)
+$$;
+CREATE FUNCTION webos_teams.app_document_grants(app text,team uuid,item uuid) RETURNS TABLE(worker text,permission text)
+LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog AS $$
+    SELECT * FROM webos_teams.document_revision_grants(app,team,NULL,item)
+$$;
+CREATE OR REPLACE FUNCTION webos_teams.take_document(app text,team uuid,target uuid,filename text,request_key uuid) RETURNS uuid
+LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog AS $$
+    SELECT webos_teams.take_document_revision(app,team,target,filename,request_key,false)
+$$;
+CREATE FUNCTION webos_teams.take_app_document(app text,team uuid,target uuid,title text,request_key uuid) RETURNS uuid
+LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog AS $$
+    SELECT webos_teams.take_document_revision(app,team,target,title,request_key,true)
+$$;
+CREATE OR REPLACE FUNCTION webos_teams.document_copy(app text,names text[])
+RETURNS TABLE(business uuid,project uuid,base_revision text,permission text,name text)
+LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog AS $$
+    SELECT * FROM webos_teams.document_working_copy(app,names,NULL)
+$$;
+CREATE FUNCTION webos_teams.app_document_copy(app text,item uuid)
+RETURNS TABLE(business uuid,project uuid,base_revision text,permission text,name text)
+LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog AS $$
+    SELECT * FROM webos_teams.document_working_copy(app,NULL,item)
+$$;
+CREATE OR REPLACE FUNCTION webos_teams.submit_document(app text,team uuid,target uuid,names text[],expected_local text,expected_base text) RETURNS text
+LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog AS $$
+    SELECT webos_teams.submit_document_revision(app,team,target,names,NULL,expected_local,expected_base)
+$$;
+CREATE FUNCTION webos_teams.submit_app_document(app text,team uuid,target uuid,item uuid,expected_local text,expected_base text) RETURNS text
+LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog AS $$
+    SELECT webos_teams.submit_document_revision(app,team,target,NULL,item,expected_local,expected_base)
+$$;
+
+REVOKE ALL ON FUNCTION webos_teams.current_document(text,text[],uuid),
+    webos_teams.share_document_revision(text,uuid,text[],uuid,text,text,text),
+    webos_teams.document_revision_grants(text,uuid,text[],uuid),
+    webos_teams.take_document_revision(text,uuid,uuid,text,uuid,boolean),webos_teams.document_working_copy(text,text[],uuid),
+    webos_teams.submit_document_revision(text,uuid,uuid,text[],uuid,text,text),webos_teams.document_sources(text),
+    webos_teams.share_app_document(text,uuid,uuid,text,text,text),webos_teams.app_document_grants(text,uuid,uuid),
+    webos_teams.take_app_document(text,uuid,uuid,text,uuid),webos_teams.app_document_copy(text,uuid),
+    webos_teams.submit_app_document(text,uuid,uuid,uuid,text,text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION webos_teams.document_sources(text),
+    webos_teams.share_app_document(text,uuid,uuid,text,text,text),webos_teams.app_document_grants(text,uuid,uuid),
+    webos_teams.take_app_document(text,uuid,uuid,text,uuid),webos_teams.app_document_copy(text,uuid),
+    webos_teams.submit_app_document(text,uuid,uuid,uuid,text,text) TO :"files_role";
+COMMIT;

@@ -19,16 +19,25 @@ TEAM_FIELDS = {
     'team-take': ('business','project','name','requestId'), 'team-copy': ('path',),
     'team-submit': ('business','project','path','revision','baseRevision'),
 }
+TEAM_CATALOG_FIELDS = {
+    'team-app-grants': ('business','item'), 'team-app-share': ('business','item','revision','worker','permission'),
+    'team-app-take': ('business','project','name','requestId'), 'team-app-copy': ('item',),
+    'team-app-submit': ('business','project','item','revision','baseRevision'),
+}
 
 
-def dispatch_project(store, principal, request, *, app):
+def dispatch_project(store, principal, request, *, app, catalog_projects=False):
     if request.get('resource') != app:
         raise Denied('Expected the owning application')
     op = request['operation']
-    exact(request, ['resource','operation',*TEAM_FIELDS[op]])
+    is_catalog = op in TEAM_CATALOG_FIELDS
+    if is_catalog and not catalog_projects:
+        raise Denied('Catalog working copies are unavailable')
+    fields = TEAM_CATALOG_FIELDS if is_catalog else TEAM_FIELDS
+    exact(request, ['resource','operation',*fields[op]])
     team = _uuid(request['business']) if 'business' in request else None
     project = _uuid(request['project']) if 'project' in request else None
-    path = list(parts(request['path'])) if 'path' in request else None
+    location = _uuid(request['item']) if 'item' in request else list(parts(request['path'])) if 'path' in request else None
     if 'worker' in request:
         worker = request['worker']
         if not isinstance(worker,str) or not worker.startswith('user:'):
@@ -36,7 +45,9 @@ def dispatch_project(store, principal, request, *, app):
         _uuid(worker[5:])
     with store.tree(principal) as db:
         if op in ('team-list','team-create','team-member'):
-            projects = db.execute('SELECT * FROM webos_teams.documents(%s)',(app,)).fetchall()
+            query = ('SELECT * FROM webos_teams.document_sources(%s)' if catalog_projects else
+                     'SELECT * FROM webos_teams.documents(%s)')
+            projects = db.execute(query,(app,)).fetchall()
             if op == 'team-create':
                 name = request['name']
                 if not isinstance(name,str) or name != name.strip() or not 1 <= len(name) <= 120:
@@ -50,26 +61,35 @@ def dispatch_project(store, principal, request, *, app):
                 return {'active':request['active']}
             businesses = db.execute('SELECT * FROM webos_teams.my_businesses()').fetchall()
             return {'businesses':[{'id':str(k),'name':n,'role':r} for k,n,r in businesses],
-                    'projects':[{'business':str(t),'project':str(p),'name':n,'permission':a} for t,p,n,a in projects]}
-        if op == 'team-grants':
-            rows = db.execute('SELECT * FROM webos_teams.document_grants(%s,%s,%s)',(app,team,path)).fetchall()
+                    'projects':[{'business':str(t),'project':str(p),'name':n,'permission':a,
+                                 **({'catalog':mode[0]} if mode else {})} for t,p,n,a,*mode in projects]}
+        if op in ('team-grants','team-app-grants'):
+            query = ('SELECT * FROM webos_teams.app_document_grants(%s,%s,%s)' if is_catalog else
+                     'SELECT * FROM webos_teams.document_grants(%s,%s,%s)')
+            rows = db.execute(query,(app,team,location)).fetchall()
             return {'grants':[{'worker':w,'permission':p} for w,p in rows]}
-        if op == 'team-share':
+        if op in ('team-share','team-app-share'):
             if request['permission'] not in ('read','edit','none'):
                 raise Denied('Unknown project permission')
-            value, = db.execute('SELECT webos_teams.share_document(%s,%s,%s,%s,%s,%s)',
-                (app,team,path,request['revision'],worker,request['permission'])).fetchone()
+            query = ('SELECT webos_teams.share_app_document(%s,%s,%s,%s,%s,%s)' if is_catalog else
+                     'SELECT webos_teams.share_document(%s,%s,%s,%s,%s,%s)')
+            value, = db.execute(query,(app,team,location,request['revision'],worker,request['permission'])).fetchone()
             return {'project':str(value) if value else None}
-        if op == 'team-take':
+        if op in ('team-take','team-app-take'):
             key = _uuid(request['requestId'])
             if not isinstance(request['name'],str):
-                raise Denied('Expected a working copy filename')
-            item, = db.execute('SELECT webos_teams.take_document(%s,%s,%s,%s,%s)',(app,team,project,request['name'],key)).fetchone()
+                raise Denied('Expected a working copy name')
+            query = ('SELECT webos_teams.take_app_document(%s,%s,%s,%s,%s)' if is_catalog else
+                     'SELECT webos_teams.take_document(%s,%s,%s,%s,%s)')
+            item, = db.execute(query,(app,team,project,request['name'],key)).fetchone()
             return {'item':str(item)}
-        if op == 'team-copy':
-            row = db.execute('SELECT * FROM webos_teams.document_copy(%s,%s)',(app,path)).fetchone()
+        if op in ('team-copy','team-app-copy'):
+            query = ('SELECT * FROM webos_teams.app_document_copy(%s,%s)' if is_catalog else
+                     'SELECT * FROM webos_teams.document_copy(%s,%s)')
+            row = db.execute(query,(app,location)).fetchone()
             return {'copy':{'business':str(row[0]),'project':str(row[1]),'baseRevision':row[2],
                             'permission':row[3],'name':row[4]} if row else None}
-        accepted, = db.execute('SELECT webos_teams.submit_document(%s,%s,%s,%s,%s,%s)',
-            (app,team,project,path,request['revision'],request['baseRevision'])).fetchone()
+        query = ('SELECT webos_teams.submit_app_document(%s,%s,%s,%s,%s,%s)' if is_catalog else
+                 'SELECT webos_teams.submit_document(%s,%s,%s,%s,%s,%s)')
+        accepted, = db.execute(query,(app,team,project,location,request['revision'],request['baseRevision'])).fetchone()
         return {'acceptedRevision':accepted}
