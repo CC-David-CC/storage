@@ -1,0 +1,306 @@
+BEGIN;
+
+-- Only a migration can install a codec. The silo owns both functions and its
+-- versioned domain rows. Historical exports retain their original codec.
+CREATE TABLE webos_files.project_codec (
+    codec text PRIMARY KEY,
+    app text NOT NULL CHECK (app ~ '^[a-z][a-z0-9-]{0,63}$'),
+    function_schema name NOT NULL, writer name NOT NULL, reader name NOT NULL
+);
+CREATE TABLE webos_files.project_extension (
+    extension text PRIMARY KEY CHECK (extension ~ '^[.][a-z0-9-]+$'),
+    codec text NOT NULL REFERENCES webos_files.project_codec
+);
+ALTER TABLE webos_files.project_codec ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_files.project_extension ENABLE ROW LEVEL SECURITY;
+
+-- Existing positional INSERTs supply the original six fields. The conditional
+-- FK keeps every ordinary revision tied to its exact bytes, even when a
+-- generated file elsewhere has the same digest.
+ALTER TABLE webos_files.revision
+    ADD COLUMN codec text REFERENCES webos_files.project_codec,
+    ADD COLUMN export_size integer,
+    ADD COLUMN opaque_digest text GENERATED ALWAYS AS (CASE WHEN codec IS NULL THEN digest END) STORED,
+    ADD CHECK ((codec IS NULL) = (export_size IS NULL)),
+    ADD CHECK (export_size BETWEEN 0 AND 134217728 AND (codec IS NULL OR digest ~ '^[0-9a-f]{64}$')),
+    DROP CONSTRAINT revision_digest_fkey,
+    ADD FOREIGN KEY (opaque_digest) REFERENCES webos_files.content(digest);
+
+CREATE OR REPLACE VIEW webos_files.current_entry AS
+SELECT l.subject,l.id,l.parent,l.name,i.directory,r.ordinal,r.digest,
+       coalesce(r.export_size,octet_length(c.bytes))::bigint AS size
+FROM webos_files.location l JOIN webos_files.item i USING(subject,id)
+LEFT JOIN LATERAL (SELECT ordinal,digest,opaque_digest,export_size FROM webos_files.revision
+                   WHERE subject=l.subject AND id=l.id ORDER BY ordinal DESC LIMIT 1) r ON true
+LEFT JOIN webos_files.content c ON c.digest=r.opaque_digest;
+
+CREATE OR REPLACE VIEW webos_exchange.revision_info AS
+SELECT f.revision,r.subject,r.id,r.ordinal,r.id::text||'.'||r.ordinal::text AS token,r.digest,
+       coalesce(r.export_size,octet_length(c.bytes)) AS size
+FROM webos_exchange.file_revision f JOIN webos_files.revision r
+    ON (r.subject,r.id,r.ordinal)=(f.owner_subject,f.item,f.ordinal)
+LEFT JOIN webos_files.content c ON c.digest=r.opaque_digest;
+
+-- Private. Callers either passed the Files path/actor checks or hold the
+-- addressed delivery / team grant for this particular accepted revision.
+CREATE FUNCTION webos_files.revision_bytes(owner_id text,item_id uuid,edition bigint)
+RETURNS bytea LANGUAGE plpgsql STABLE SET search_path=pg_catalog AS $$
+DECLARE r webos_files.revision; spec webos_files.project_codec; body bytea;
+BEGIN
+    SELECT * INTO STRICT r FROM webos_files.revision WHERE (subject,id,ordinal)=(owner_id,item_id,edition);
+    IF r.codec IS NULL THEN
+        SELECT c.bytes INTO STRICT body FROM webos_files.content c WHERE c.digest=r.opaque_digest;
+    ELSE
+        SELECT * INTO STRICT spec FROM webos_files.project_codec WHERE codec=r.codec;
+        EXECUTE format('SELECT convert_to(%I.%I($1,$2,$3)::text,''UTF8'')',spec.function_schema,spec.reader)
+            INTO body USING owner_id,item_id,edition;
+        IF octet_length(body) IS DISTINCT FROM r.export_size OR encode(sha256(body),'hex') IS DISTINCT FROM r.digest THEN
+            RAISE EXCEPTION 'Generated project differs from its accepted revision' USING ERRCODE='22000';
+        END IF;
+    END IF;
+    RETURN body;
+END;
+$$;
+
+CREATE FUNCTION webos_files.open_generated(names text[],item_id uuid,edition bigint)
+RETURNS bytea LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE owner_id text:=webos_files.actor_for('read'); e webos_files.current_entry; app_id text;
+BEGIN
+    SELECT * INTO e FROM webos_files.find_entry(owner_id,names);
+    IF (e.id,e.ordinal) IS DISTINCT FROM (item_id,edition) THEN
+        RAISE EXCEPTION 'File revision changed' USING ERRCODE='WF409';
+    END IF;
+    SELECT c.app INTO app_id FROM webos_files.revision r JOIN webos_files.project_codec c USING(codec)
+        WHERE (r.subject,r.id,r.ordinal)=(owner_id,item_id,edition);
+    IF NOT FOUND THEN RETURN NULL; END IF;
+    IF NOT webos_files.preview_available(app_id) THEN RAISE EXCEPTION 'Project preview unavailable' USING ERRCODE='42501'; END IF;
+    RETURN webos_files.revision_bytes(owner_id,item_id,edition);
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION webos_files.read_piece(names text[],item_id uuid,version bigint,pos integer,amount integer)
+RETURNS bytea LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE owner_id text:=webos_files.actor_for('read'); result bytea;
+BEGIN
+    IF pos<0 OR amount NOT BETWEEN 1 AND 1048576 THEN RAISE EXCEPTION 'Invalid file range' USING ERRCODE='22023'; END IF;
+    SELECT substring(c.bytes FROM pos+1 FOR amount) INTO result FROM webos_files.find_entry(owner_id,names) e
+        JOIN webos_files.revision r ON (r.subject,r.id,r.ordinal)=(e.subject,e.id,e.ordinal)
+        JOIN webos_files.content c ON c.digest=r.opaque_digest WHERE e.id=item_id AND e.ordinal=version;
+    IF FOUND THEN RETURN result; END IF;
+    result:=webos_files.open_generated(names,item_id,version);
+    IF result IS NULL THEN RAISE EXCEPTION 'File revision changed' USING ERRCODE='WF409'; END IF;
+    RETURN substring(result FROM pos+1 FOR amount);
+END;
+$$;
+
+CREATE FUNCTION webos_files.write_generated(spec webos_files.project_codec,who text,item_id uuid,edition bigint,doc jsonb)
+RETURNS bytea LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+DECLARE rendered jsonb; body bytea;
+BEGIN
+    EXECUTE format('SELECT %I.%I($1,$2,$3,$4)',spec.function_schema,spec.writer) USING who,item_id,edition,doc;
+    EXECUTE format('SELECT %I.%I($1,$2,$3)',spec.function_schema,spec.reader) INTO rendered USING who,item_id,edition;
+    IF rendered IS DISTINCT FROM doc THEN
+        RAISE EXCEPTION 'Project records do not reconstruct the submitted document' USING ERRCODE='22023';
+    END IF;
+    body:=convert_to(rendered::text,'UTF8');
+    IF octet_length(body)>134217728 THEN RAISE EXCEPTION 'Generated project exceeds file size limit' USING ERRCODE='22023'; END IF;
+    RETURN body;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION webos_files.accept_file(names text[], expected text, body bytea, claimed text, expected_revision text)
+RETURNS TABLE(id uuid,ordinal bigint,digest text,size bigint) LANGUAGE plpgsql
+SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.actor_for(CASE WHEN expected IS NULL THEN 'create' ELSE 'replace' END);
+    old webos_files.current_entry; old_codec text; spec webos_files.project_codec;
+    item_id uuid; edition bigint; accepted text; length integer; doc jsonb;
+BEGIN
+    IF body IS NULL OR claimed IS NULL OR octet_length(body)>134217728 OR encode(sha256(body),'hex')<>claimed THEN
+        RAISE EXCEPTION 'Invalid file upload or checksum' USING ERRCODE='22023';
+    END IF;
+    PERFORM pg_advisory_xact_lock(4831,0);
+    SELECT * INTO old FROM webos_files.find_entry(who,names);
+    PERFORM webos_files.check_expected(who,old.id,old.ordinal,expected_revision);
+    IF expected IS DISTINCT FROM old.digest OR old.directory THEN RAISE EXCEPTION 'Stale file revision' USING ERRCODE='WF409'; END IF;
+
+    SELECT r.codec INTO old_codec FROM webos_files.revision r WHERE (r.subject,r.id,r.ordinal)=(who,old.id,old.ordinal);
+    SELECT c.* INTO spec FROM webos_files.project_codec c WHERE c.codec=coalesce(old_codec,
+        (SELECT x.codec FROM webos_files.project_extension x WHERE x.extension=substring(lower(names[cardinality(names)]) FROM '[.][a-z0-9-]+$')));
+    IF spec.codec IS NOT NULL AND NOT webos_files.preview_available(spec.app) THEN
+        RAISE EXCEPTION 'Project preview unavailable' USING ERRCODE='42501';
+    END IF;
+    IF spec.codec IS NOT NULL AND old.id IS NOT NULL AND expected_revision IS NULL THEN
+        RAISE EXCEPTION 'Accepted revision required for project write' USING ERRCODE='WF409';
+    END IF;
+    IF old.id IS NOT NULL AND old_codec IS NOT DISTINCT FROM spec.codec AND old.digest=claimed THEN
+        RETURN QUERY SELECT old.id,old.ordinal,old.digest,old.size;
+        RETURN;
+    END IF;
+    IF spec.codec IS NOT NULL THEN
+        BEGIN
+            -- A duplicate JSON key would discard a submitted value during jsonb conversion.
+            IF NOT (convert_from(body,'UTF8') IS JSON OBJECT WITH UNIQUE KEYS) THEN
+                RAISE EXCEPTION 'Expected a project object with unique keys' USING ERRCODE='22023';
+            END IF;
+            doc:=convert_from(body,'UTF8')::jsonb;
+        EXCEPTION WHEN data_exception THEN RAISE EXCEPTION 'Invalid project JSON' USING ERRCODE='22023';
+        END;
+        IF old_codec=spec.codec THEN
+            IF doc=convert_from(webos_files.revision_bytes(who,old.id,old.ordinal),'UTF8')::jsonb THEN
+                RETURN QUERY SELECT old.id,old.ordinal,old.digest,old.size;
+                RETURN;
+            END IF;
+        END IF;
+    END IF;
+    item_id:=old.id;
+    IF item_id IS NULL THEN
+        PERFORM webos_files.check_quota(who,0,1);
+        item_id:=webos_files.new_item(who,names,false);
+    END IF;
+    edition:=coalesce(old.ordinal,0)+1;
+    IF spec.codec IS NULL THEN
+        accepted:=claimed;
+        length:=octet_length(body);
+        IF NOT EXISTS(SELECT FROM webos_files.content c WHERE c.digest=accepted) THEN
+            INSERT INTO webos_files.content(bytes) VALUES(body);
+        END IF;
+    ELSE
+        -- A silo writes deltas to its scoped relations. The reader must reproduce
+        -- the entire submitted document before this transaction can be accepted.
+        body:=webos_files.write_generated(spec,who,item_id,edition,doc);
+        length:=octet_length(body);
+        accepted:=encode(sha256(body),'hex');
+        INSERT INTO webos_files.versioned_item VALUES(who,item_id) ON CONFLICT DO NOTHING;
+        INSERT INTO webos_files.preview_item VALUES(who,item_id,spec.app) ON CONFLICT DO NOTHING;
+        IF NOT EXISTS(SELECT FROM webos_files.preview_item p WHERE (p.subject,p.id,p.app)=(who,item_id,spec.app)) THEN
+            RAISE EXCEPTION 'File belongs to another app' USING ERRCODE='22023';
+        END IF;
+    END IF;
+    -- The location for a new item already appears in the quota count.
+    PERFORM webos_files.check_quota(who,length-coalesce(old.size,0),0);
+    INSERT INTO webos_files.revision(subject,id,ordinal,digest,actor,accepted_at,codec,export_size)
+        VALUES(who,item_id,edition,accepted,who,clock_timestamp(),spec.codec,CASE WHEN spec.codec IS NOT NULL THEN length END);
+    RETURN QUERY SELECT item_id,edition,accepted,length::bigint;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION webos_exchange.receive(app text,target uuid,expected text,folder text[]) RETURNS jsonb
+LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.actor_for('create'); o webos_exchange.offer%ROWTYPE; p record; saved record;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    o:=webos_exchange.addressed(app,target,expected);
+    IF EXISTS(SELECT FROM webos_exchange.acceptance WHERE offer=target) THEN RETURN webos_exchange.receipt(target); END IF;
+    INSERT INTO webos_exchange.acceptance(offer) VALUES(target);
+    FOR p IN SELECT payload.pos,payload.filename,r.subject,r.id,r.ordinal,r.digest FROM webos_exchange.payload payload JOIN webos_exchange.revision_info r
+        ON r.revision=payload.source WHERE payload.offer=target ORDER BY payload.pos LOOP
+        SELECT * INTO STRICT saved FROM webos_files.accept_file(folder||p.filename,NULL,
+            webos_files.revision_bytes(p.subject,p.id,p.ordinal),p.digest,NULL);
+        IF saved.digest IS DISTINCT FROM p.digest THEN
+            RAISE EXCEPTION 'Received copy differs from the offered revision' USING ERRCODE='WF409';
+        END IF;
+        INSERT INTO webos_exchange.received_file VALUES(target,p.pos,webos_exchange.reference(who,saved.id,saved.ordinal));
+    END LOOP;
+    RETURN webos_exchange.receipt(target);
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION webos_teams.take_document(app text,team uuid,target uuid,filename text,request_key uuid) RETURNS uuid
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_teams.document_actor(app,'create'); f webos_teams.document_location; prior webos_teams.working_copy; copy_id uuid;
+BEGIN
+    IF request_key IS NULL OR filename IS NULL OR length(filename) NOT BETWEEN 1 AND 255 OR filename ~ '[/[:cntrl:]]'
+       OR strpos(filename,chr(92))>0 OR NOT EXISTS(SELECT FROM webos_teams.document_format WHERE kind=app AND right(lower(filename),length(extension))=extension)
+       THEN RAISE EXCEPTION 'Expected a project filename' USING ERRCODE='22023'; END IF;
+    PERFORM pg_advisory_xact_lock(4831,0);
+    f:=webos_teams.assigned_document(app,team,target,'read');
+    SELECT * INTO prior FROM webos_teams.working_copy w WHERE (w.worker,w.request_id)=(who,request_key);
+    IF FOUND THEN
+        IF (prior.business,prior.project,prior.original_name) IS DISTINCT FROM (team,target,filename) THEN RAISE EXCEPTION 'Copy request differs' USING ERRCODE='WF409'; END IF;
+        RETURN prior.item;
+    END IF;
+    SELECT a.id INTO STRICT copy_id FROM webos_files.accept_file(ARRAY[filename],NULL,
+        webos_files.revision_bytes(f.owner_subject,f.item,f.ordinal),f.digest,NULL) a;
+    INSERT INTO webos_teams.working_copy VALUES(who,copy_id,team,target,f.ordinal,request_key,filename);
+    RETURN copy_id;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION webos_teams.submit_document(app text,team uuid,target uuid,names text[],expected_local text,expected_base text) RETURNS text
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_teams.document_actor(app,'replace'); f webos_teams.document_location; local_file record;
+    copy webos_teams.working_copy; result_token text; submitted bigint; base_ref bigint; result_ref bigint; edition bigint;
+    spec webos_files.project_codec; body bytea;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    f:=webos_teams.assigned_document(app,team,target,'replace');
+    SELECT * INTO STRICT local_file FROM webos_files.file_info(names);
+    SELECT * INTO copy FROM webos_teams.working_copy w WHERE (w.worker,w.item,w.business,w.project)=(who,local_file.id,team,target) FOR UPDATE;
+    IF NOT FOUND THEN RAISE EXCEPTION 'Your working copy is required' USING ERRCODE='42501'; END IF;
+    SELECT accepted.token INTO result_token FROM webos_teams.submission s
+        JOIN webos_exchange.revision_info src ON src.revision=s.proposed JOIN webos_exchange.revision_info base ON base.revision=s.base
+        JOIN webos_exchange.revision_info accepted ON accepted.revision=s.accepted
+        WHERE (src.subject,src.id,src.token)=(who,local_file.id,expected_local)
+        AND (base.subject,base.id,base.token)=(f.owner_subject,f.item,expected_base);
+    IF FOUND THEN RETURN result_token; END IF;
+    IF expected_local IS DISTINCT FROM local_file.id::text||'.'||local_file.ordinal::text
+        OR expected_base IS DISTINCT FROM f.item::text||'.'||copy.base_ordinal::text OR f.ordinal<>copy.base_ordinal
+        OR f.document_key IS DISTINCT FROM webos_teams.native_key(app,who,local_file.id,local_file.ordinal) THEN
+        RAISE EXCEPTION 'Project edition changed. Keep your working copy.' USING ERRCODE='WF409'; END IF;
+    submitted:=webos_exchange.reference(who,local_file.id,local_file.ordinal);
+    base_ref:=webos_exchange.reference(f.owner_subject,f.item,f.ordinal);
+    edition:=f.ordinal;
+    result_ref:=base_ref;
+    IF f.digest<>local_file.digest THEN
+        PERFORM webos_files.check_quota(f.owner_subject,local_file.size-f.size,0);
+        edition:=edition+1;
+        SET CONSTRAINTS webos_exchange.file_revision_owner_subject_item_ordinal_fkey DEFERRED;
+        result_ref:=webos_exchange.reference(f.owner_subject,f.item,edition);
+    END IF;
+    INSERT INTO webos_teams.submission VALUES(submitted,base_ref,result_ref);
+    IF result_ref<>base_ref THEN
+        SELECT c.* INTO spec FROM webos_files.project_codec c WHERE c.codec=coalesce(
+            (SELECT r.codec FROM webos_files.revision r WHERE (r.subject,r.id,r.ordinal)=(f.owner_subject,f.item,f.ordinal)),
+            (SELECT r.codec FROM webos_files.revision r WHERE (r.subject,r.id,r.ordinal)=(who,local_file.id,local_file.ordinal)));
+        IF spec.codec IS NULL THEN
+            INSERT INTO webos_files.revision VALUES(f.owner_subject,f.item,edition,local_file.digest,who,clock_timestamp());
+        ELSE
+            IF spec.app<>app THEN RAISE EXCEPTION 'Working copy belongs to another app' USING ERRCODE='22023'; END IF;
+            body:=webos_files.write_generated(spec,f.owner_subject,f.item,edition,
+                convert_from(webos_files.revision_bytes(who,local_file.id,local_file.ordinal),'UTF8')::jsonb);
+            IF encode(sha256(body),'hex') IS DISTINCT FROM local_file.digest OR octet_length(body) IS DISTINCT FROM local_file.size THEN
+                RAISE EXCEPTION 'Team revision differs from the submitted copy' USING ERRCODE='WF409';
+            END IF;
+            INSERT INTO webos_files.revision(subject,id,ordinal,digest,actor,accepted_at,codec,export_size)
+                VALUES(f.owner_subject,f.item,edition,local_file.digest,who,clock_timestamp(),spec.codec,local_file.size);
+        END IF;
+        SET CONSTRAINTS webos_exchange.file_revision_owner_subject_item_ordinal_fkey IMMEDIATE;
+        IF f.document_key IS DISTINCT FROM webos_teams.native_key(app,f.owner_subject,f.item,edition) THEN
+            RAISE EXCEPTION 'Native project capture failed' USING ERRCODE='22023'; END IF;
+    END IF;
+    UPDATE webos_teams.working_copy SET base_ordinal=edition WHERE (worker,item)=(who,local_file.id);
+    RETURN f.item::text||'.'||edition::text;
+END;
+$$;
+
+-- Callers compare the upload with the transfer fields. The ordinary four
+-- revision fields describe what Open/Export will return.
+CREATE FUNCTION webos_files.accept_transfer(names text[],expected text,body bytea,claimed text,expected_revision text)
+RETURNS TABLE(id uuid,ordinal bigint,digest text,size bigint,generated boolean,converted_from_opaque boolean)
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE saved record; who text:=webos_files.actor_for(CASE WHEN expected IS NULL THEN 'create' ELSE 'replace' END);
+BEGIN
+    SELECT * INTO STRICT saved FROM webos_files.accept_file(names,expected,body,claimed,expected_revision);
+    RETURN QUERY SELECT saved.id,saved.ordinal,saved.digest,saved.size,(r.codec IS NOT NULL),
+        (r.codec IS NOT NULL AND expected IS NOT NULL AND expected_revision IS DISTINCT FROM r.id::text||'.'||r.ordinal::text
+            AND EXISTS(SELECT FROM webos_files.revision prior WHERE
+                (prior.subject,prior.id,prior.ordinal)=(r.subject,r.id,r.ordinal-1) AND prior.codec IS NULL))
+        FROM webos_files.revision r WHERE (r.subject,r.id,r.ordinal)=(who,saved.id,saved.ordinal);
+END;
+$$;
+REVOKE ALL ON FUNCTION webos_files.write_generated(webos_files.project_codec,text,uuid,bigint,jsonb),
+    webos_files.revision_bytes(text,uuid,bigint),webos_files.open_generated(text[],uuid,bigint),
+    webos_files.accept_transfer(text[],text,bytea,text,text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION webos_files.open_generated(text[],uuid,bigint),
+    webos_files.accept_transfer(text[],text,bytea,text,text) TO :"files_role";
+COMMIT;

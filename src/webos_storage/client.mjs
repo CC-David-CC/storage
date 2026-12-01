@@ -253,10 +253,23 @@ export class UserFiles{
     const commit = async (op, fields, binary = null) => {
       const receipt = await this.request(op,{...fields,...condition},binary);
       try {
-        requireThat(receipt?.bytes === size && receipt.sha256 === sha256,'Files did not confirm the uploaded bytes');
+        if (receipt?.representation === 'generated') {
+          requireThat(receipt.uploadBytes === size && receipt.uploadSHA256 === sha256,
+            'Files did not confirm the uploaded project');
+          requireThat(Number.isSafeInteger(receipt.bytes) && receipt.bytes > 0 && receipt.bytes <= MAX_FILE &&
+            typeof receipt.sha256 === 'string' && /^[0-9a-f]{64}$/.test(receipt.sha256) &&
+            typeof receipt.acceptedRevision === 'string' && fileRevision.test(receipt.acceptedRevision),
+            'Files did not confirm the generated project');
+          if (previousSHA256 === null) {
+            requireThat(receipt.acceptedRevision.endsWith('.1'), 'Files did not confirm the new project revision');
+          }
+        } else {
+          requireThat(receipt?.bytes === size && receipt.sha256 === sha256,'Files did not confirm the uploaded bytes');
+        }
         if (previousRevision !== null) {
           const [id, ordinal] = previousRevision.split('.');
-          const expected = BigInt(ordinal) + (sha256 === previousSHA256 ? 0n : 1n);
+          const converted = receipt.representation === 'generated' && receipt.convertedFromOpaque === true;
+          const expected = BigInt(ordinal) + (receipt.sha256 === previousSHA256 && !converted ? 0n : 1n);
           requireThat(receipt.acceptedRevision === id+'.'+expected,'Files did not confirm the accepted revision');
         }
         return receipt;

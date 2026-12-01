@@ -51,3 +51,37 @@ test('HTTP save errors retain the advertised Retry-After delay',async()=>{
   await assert.rejects(client.post('/gateway/upload','{}'),error=>error.status===429&&error.retryAfterMs===undefined);
  }finally{globalThis.fetch=before;}
 });
+
+test('write separately confirms the uploaded project and the exported revision',async()=>{
+  const client = new UserFiles(authority(()=>{}),{workerUrl:'/verify-worker.mjs'});
+  client.supportsStreamingUpload = async()=>false;
+  const upload = new TextEncoder().encode('{ "miles" : 12504 }');
+  const canonical = '{"miles": 12504}';
+  const checksum = async bytes => [...new Uint8Array(await crypto.subtle.digest('SHA-256',bytes))]
+    .map(value=>value.toString(16).padStart(2,'0')).join('');
+  const sha256 = await checksum(new TextEncoder().encode(canonical));
+  const id = 'abeef000-0000-4000-8000-000000000001';
+  const receipt = {representation:'generated',uploadBytes:upload.length,uploadSHA256:await checksum(upload),
+    bytes:canonical.length,sha256,acceptedRevision:id+'.1'};
+  let reply = receipt;
+  client.request = async()=>reply;
+  assert.notEqual(receipt.uploadSHA256,sha256);
+  assert.deepEqual(await client.write('Mileage.fleet',upload),receipt);
+  assert.deepEqual(await client.write('Mileage.fleet',upload,sha256,{previousRevision:id+'.1'}),receipt);
+  const prior = '1'.repeat(64);
+  reply = {...receipt,acceptedRevision:id+'.2'};
+  assert.deepEqual(await client.write('Mileage.fleet',upload,prior,{previousRevision:id+'.1'}),reply);
+  await assert.rejects(client.write('Mileage.fleet',upload,sha256,{previousRevision:id+'.1'}),{outcome:'unknown'});
+  reply = {...reply,convertedFromOpaque:true};
+  assert.deepEqual(await client.write('Mileage.fleet',upload,sha256,{previousRevision:id+'.1'}),reply);
+
+  for (const invalid of [{uploadBytes:0},{uploadSHA256:prior},{sha256:'bad'},{bytes:-1},
+                         {acceptedRevision:id+'.2'},{acceptedRevision:null}]) {
+    reply = {...receipt,...invalid};
+    await assert.rejects(client.write('Mileage.fleet',upload),{outcome:'unknown'});
+  }
+  reply = {bytes:canonical.length,sha256};
+  await assert.rejects(client.write('Signed.pdf',upload),{outcome:'unknown'});
+  reply = {bytes:upload.length,sha256:receipt.uploadSHA256};
+  assert.deepEqual(await client.write('Signed.pdf',upload),reply);
+});

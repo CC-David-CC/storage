@@ -1,0 +1,11 @@
+# Generated administrative projects
+
+Migration 026 lets an app register a native project extension and a versioned PostgreSQL reader and writer. The owning app supplies the domain schema in its own repository. Only the migration owner can register or alter a codec. Each accepted generated revision pins the codec used to reproduce it. Keep that reader available while its revisions exist.
+
+The writer receives the authenticated owner scope, stable Files item ID, next revision and validated JSON syntax. It validates its own schema and writes changes to its business relations. The reader reconstructs that revision as a JSON object. Files checks the reconstructed object against the submitted document, hashes its UTF-8 representation and commits the business facts and revision in one transaction. The item retains its location and existing revision, membership and grant checks. Saving a generated project stores its digest and size alongside the revision. An ordinary uploaded file retains its content reference and exact bytes.
+
+The registered Files client verifies the transfer against `uploadSHA256` and `uploadBytes` for a generated save. The response's `sha256`, `bytes` and `acceptedRevision` identify the saved export. A formatting-only retry keeps the same revision. An existing opaque edition can convert on its next confirmed save and produce the same digest under a new revision. The server marks that transition with `convertedFromOpaque`. The normal binary upload, delta and JSON transports share the receipt checks.
+
+Addressed deliveries resolve the selected historical revision, even after the sender edits the project. A working copy uses the current membership and project grant. Submitting that copy checks the base revision and records the worker as the actor on the owner's accepted project. Direct access to an arbitrary owner's historical bytes is reserved to those checked server functions.
+
+Before enabling an app, replay its actual project through the launcher and My files, inspect the relational facts and content store, and verify fresh-session reopen, conflict recovery and restore. A codec change that affects accepted bytes needs a new codec identity and an explicit migration. [Shared database regression](../../tests/postgres_generated_projects.py)

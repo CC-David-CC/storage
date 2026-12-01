@@ -19,6 +19,7 @@ MAX_FILE = 128 * BLOCK
 
 class PostgresTreeStore(PostgresHomeStore):
     native_project_reader = None
+    generated_projects = False
     on_project_activity = None
     supports_accepted_revisions = True
     metadata_version = 3
@@ -40,6 +41,9 @@ class PostgresTreeStore(PostgresHomeStore):
         self.tree_epoch = epoch
         self.versioned_writes, = db.execute(
             "SELECT to_regprocedure('webos_files.accept_file(text[],text,bytea,text,text)') IS NOT NULL"
+        ).fetchone()
+        self.generated_projects, = db.execute(
+            "SELECT to_regprocedure('webos_files.accept_transfer(text[],text,bytea,text,text)') IS NOT NULL"
         ).fetchone()
         limits=(self.per_user_bytes,self.per_user_entries,self.total_bytes,self.total_entries)
         if db.execute('SELECT home_bytes,home_entries,total_bytes,total_entries FROM webos_files.tree_config').fetchall()!=[limits]:
@@ -147,13 +151,23 @@ class PostgresTreeStore(PostgresHomeStore):
             with self.tree(principal) as db:
                 item,version,digest,size=self._info(db,names,integer(maximum_bytes,1,self.per_user_bytes))
                 actual=hashlib.sha256()
-                for offset in range(0,size,BLOCK):
-                    amount=min(BLOCK,size-offset)
-                    block,=db.execute('SELECT webos_files.read_piece(%s,%s,%s,%s,%s)',(names,item,version,offset,amount)).fetchone()
-                    if len(block)!=amount: raise ValueError('Incomplete stored file')
-                    stream.write(block); actual.update(block)
+                generated = None
+                if self.generated_projects:
+                    generated, = db.execute('SELECT webos_files.open_generated(%s,%s,%s)',
+                                            (names,item,version)).fetchone()
+                if generated is None:
+                    for offset in range(0,size,BLOCK):
+                        amount=min(BLOCK,size-offset)
+                        block,=db.execute('SELECT webos_files.read_piece(%s,%s,%s,%s,%s)',(names,item,version,offset,amount)).fetchone()
+                        if len(block)!=amount: raise ValueError('Incomplete stored file')
+                        stream.write(block); actual.update(block)
+                else:
+                    if len(generated) != size:
+                        raise ValueError('Incomplete generated project')
+                    stream.write(generated)
+                    actual.update(generated)
                 if actual.hexdigest()!=digest: raise ValueError('Stored content differs from its accepted file digest')
-                if self.native_project_reader is not None:
+                if generated is None and self.native_project_reader is not None:
                     model = self.native_project_reader(db, names, item, version)
                     if model is not None:
                         from .json_wire import emit_json
@@ -214,14 +228,22 @@ class PostgresTreeStore(PostgresHomeStore):
                 if previous_revision is not None and not self.versioned_writes:
                     db.execute("SELECT webos_files.require_revision(%s,%s,'replace')", (names,previous_revision))
                 payload = "(SELECT coalesce(string_agg(bytes,''::bytea ORDER BY part),''::bytea) FROM pg_temp.incoming)"
-                if self.versioned_writes:
+                generated = False
+                if self.generated_projects:
+                    item,ordinal,accepted,length,generated,converted = db.execute(
+                        f'SELECT * FROM webos_files.accept_transfer(%s,%s,{payload},%s,%s)',
+                        (names,previous_sha256,sha256,previous_revision)
+                    ).fetchone()
+                elif self.versioned_writes:
                     row = db.execute(f'SELECT * FROM webos_files.accept_file(%s,%s,{payload},%s,%s)',
                                      (names,previous_sha256,sha256,previous_revision))
+                    item,ordinal,accepted,length = row.fetchone()
                 else:
                     row = db.execute(f'SELECT * FROM webos_files.accept_file(%s,%s,{payload},%s)',
                                      (names,previous_sha256,sha256))
-                item,ordinal,accepted,length = row.fetchone()
-                if (accepted,length)!=(sha256,size): raise ValueError('Unconfirmed stored file')
+                    item,ordinal,accepted,length = row.fetchone()
+                if not generated and (accepted,length)!=(sha256,size):
+                    raise ValueError('Unconfirmed stored file')
                 committing=True
             phase('committed')
         except Exception as exc:
@@ -229,7 +251,12 @@ class PostgresTreeStore(PostgresHomeStore):
             raise
         if self.on_project_activity:
             self.on_project_activity(principal)
-        return {'bytes':size,'sha256':accepted,'acceptedRevision':f'{item}.{ordinal}'}
+        receipt = {'bytes':length,'sha256':accepted,'acceptedRevision':f'{item}.{ordinal}'}
+        if generated:
+            receipt.update(representation='generated',uploadSHA256=sha256,uploadBytes=size)
+            if converted:
+                receipt['convertedFromOpaque'] = True
+        return receipt
 
     def mkdir(self, principal, path):
         with self.mutation(principal) as db:
