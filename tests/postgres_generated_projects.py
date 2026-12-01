@@ -1,4 +1,4 @@
-"""Exercise migration 026 in a rollback-only transaction on a disposable release clone."""
+"""Exercise generated codecs in a rollback-only transaction on a disposable release clone."""
 from contextlib import contextmanager, nullcontext
 from hashlib import sha256
 import json
@@ -58,11 +58,23 @@ def verify(database):
             SECURITY DEFINER SET search_path=pg_catalog AS $$
                 SELECT webos_exchange.receive('qa-readings',offer,checksum,ARRAY['Documents'])
             $$;
+            CREATE FUNCTION qa_readings.prepare(doc jsonb) RETURNS jsonb LANGUAGE plpgsql
+            IMMUTABLE SET search_path=pg_catalog AS $$
+            BEGIN
+                IF NOT doc?'legacy' THEN RETURN doc; END IF;
+                IF doc->'legacy' IS DISTINCT FROM doc->'readings' THEN
+                    RAISE EXCEPTION 'Legacy copies disagree' USING ERRCODE='22023';
+                END IF;
+                RETURN doc->'readings';
+            END;
+            $$;
             REVOKE ALL ON ALL FUNCTIONS IN SCHEMA qa_readings FROM PUBLIC;
             GRANT USAGE ON SCHEMA qa_readings TO webos_live_files;
             GRANT EXECUTE ON FUNCTION qa_readings.offer(text,jsonb,text[],text),qa_readings.receive(uuid,text) TO webos_live_files;
             INSERT INTO webos_files.project_codec VALUES('qa-readings/1','qa-readings','qa_readings','save','render');
+            INSERT INTO webos_files.project_codec VALUES('qa-readings/2','qa-readings','qa_readings','save','render','prepare');
             INSERT INTO webos_files.project_extension VALUES('.qareadings','qa-readings/1');
+            INSERT INTO webos_files.project_extension VALUES('.qanormalized','qa-readings/2');
             CREATE VIEW qa_readings.editions AS SELECT subject AS owner_subject,id AS item,ordinal,'qa-log'::text AS document_key
                 FROM webos_files.revision WHERE codec='qa-readings/1';
             INSERT INTO webos_teams.document_format VALUES('qa-readings','.qareadings','qa_readings.editions'::regclass);
@@ -125,6 +137,21 @@ def verify(database):
             check('Generated receipt identifies accepted bytes and a distinct verified upload', old[1:]==(1,sha256(raw).hexdigest(),len(raw),True,False) and first!=raw and json.loads(first)==json.loads(raw))
             check('Canonical read through range API', query('SELECT webos_files.read_piece(%s,%s,%s,2,7)',([name],*old[:2])).fetchone()==(raw[2:9],))
             check('Formatting-only edit reuses the accepted revision', save(raw,old)==old and save(first,old)==old)
+            normalized_name = 'Legacy.qanormalized'
+            legacy = b'{"legacy":{"Van":1200},"readings":{"Van":1200}}'
+            normalized = save(legacy,path=normalized_name)
+            normalized_bytes = open_file(normalized,normalized_name)
+            check('Opt-in codec saves the verified canonical facts of a redundant legacy upload',
+                  normalized[2:4]==(sha256(normalized_bytes).hexdigest(),len(normalized_bytes))
+                  and json.loads(normalized_bytes)=={'Van':1200})
+            check('A canonical save after import reuses the edition',save(normalized_bytes,normalized,normalized_name)==normalized)
+            refused('Legacy copies of the same fact must agree','22023',lambda:save(
+                b'{"legacy":{"Van":12},"readings":{"Van":13}}',normalized,normalized_name))
+            refused('A normalizer cannot accept a reconstruction that lost a reading','22023',lambda:save(
+                b'{"legacy":{"Truck":17},"readings":{"Truck":17}}',normalized,normalized_name))
+            refused('Upload digest is checked before codec normalization','22023',lambda:save(
+                legacy,normalized,normalized_name,checksum=normalized[2]))
+            check('Failed canonical saves preserve the current project',open_file(normalized,normalized_name)==normalized_bytes)
             token=f'{old[0]}.{old[1]}'
             payload=json.dumps([{'path':[name],'revision':token}])
             offer, = query('SELECT qa_readings.offer(%s,%s::jsonb,%s,%s)',(second[0],payload,[name],token)).fetchone()
@@ -219,7 +246,8 @@ def verify(database):
         check('Only the changed business fact was added in edition two',
               query('SELECT vehicle,miles FROM qa_readings.reading WHERE item=%s AND edition=2',(old[0],)).fetchall()==[('Bee Truck 1',12504)])
         check('No serialized upload or export is stored for either edition',
-              query('SELECT count(*) FROM webos_files.content WHERE digest=ANY(%s)',([sha256(b).hexdigest() for b in (first,raw,changed,new_raw)],)).fetchone()==(0,))
+              query('SELECT count(*) FROM webos_files.content WHERE digest=ANY(%s)',([sha256(b).hexdigest() for b in
+                    (first,raw,changed,new_raw,legacy,normalized_bytes)],)).fetchone()==(0,))
         check('Original bytes are present exactly once',query('SELECT count(*) FROM webos_files.content WHERE bytes=%s',(original,)).fetchone()==(1,))
         reference, = query('SELECT webos_exchange.reference(%s,%s,1)',(owner[0],old[0])).fetchone()
         check('Exchange sees the old edition’s canonical size after a later edit',
