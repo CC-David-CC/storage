@@ -68,6 +68,14 @@ def verify(database):
                 RETURN doc->'readings';
             END;
             $$;
+            CREATE FUNCTION qa_readings.require_reader(who text) RETURNS void LANGUAGE plpgsql
+            SET search_path=pg_catalog AS $$
+            BEGIN
+                IF current_setting('qa_readings.blocked_subject',true)=who THEN
+                    RAISE EXCEPTION 'Reading access revoked' USING ERRCODE='42501';
+                END IF;
+            END;
+            $$;
             REVOKE ALL ON ALL FUNCTIONS IN SCHEMA qa_readings FROM PUBLIC;
             GRANT USAGE ON SCHEMA qa_readings TO webos_live_files;
             GRANT EXECUTE ON FUNCTION qa_readings.offer(text,jsonb,text[],text),qa_readings.receive(uuid,text) TO webos_live_files;
@@ -194,6 +202,16 @@ def verify(database):
             check('Conversion of an opaque revision can advance the token with identical bytes',
                   promoted[:4]==(prior[0],2,prior[2],prior[3]) and promoted[4:]==(True,True))
             check('Retry of a previously converted project signals an ordinary no-op',save(b'{"Van": 300}',promoted,'Older.qareadings')[4:]==(True,False))
+        with db.transaction(force_rollback=True):
+            query("UPDATE webos_files.project_codec SET read_guard='require_reader' WHERE codec='qa-readings/1'")
+            query("SELECT set_config('qa_readings.blocked_subject',%s,true)",(owner[0],))
+            with session(owner):
+                refused('App read guard rejects a generated open while the preview is still granted','42501',lambda:open_file(now))
+                refused('Generated range reads enforce the same guard','42501',lambda:query(
+                    'SELECT webos_files.read_piece(%s,%s,%s,0,1)',([name],*now[:2])))
+                check('Codecs with no read guard remain readable',open_file(normalized,normalized_name)==normalized_bytes)
+            check('Archive verification still reconstructs the exact protected revision',query(
+                'SELECT webos_files.revision_bytes(%s,%s,%s)',(owner[0],*now[:2])).fetchone()==(new_raw,))
         team = uuid4()
         with session(owner):
             query('SELECT webos_teams.create_business(%s,%s)',(team,'Fictional dispatch office'))
