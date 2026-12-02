@@ -1,4 +1,4 @@
--- Run after 037 on a disposable database using a restricted Files role.
+-- Run after 040 on a disposable database using a restricted Files role.
 BEGIN;
 SELECT set_config('webos_files.tree_epoch',epoch::text,true) FROM webos_files.tree_authority \g /dev/null
 SELECT set_config('webos_files.admission_epoch',epoch::text,true) FROM webos_files.admission_authority \g /dev/null
@@ -25,6 +25,7 @@ END $$;
 SET LOCAL ROLE :"files_role";
 SELECT pg_temp.require(row_security_active('webos_files.released_app') AND
     NOT has_table_privilege(current_user,'webos_files.released_app','SELECT,INSERT,UPDATE,DELETE,TRUNCATE') AND
+    NOT has_table_privilege(current_user,'webos_files.command_only_account','SELECT,INSERT,UPDATE,DELETE,TRUNCATE') AND
     NOT has_function_privilege(current_user,'webos_files.app_available_to(text,text)','EXECUTE'), 'policy privileges');
 SELECT pg_temp.require(NOT webos_files.preview_available('qa-release'), 'unreleased app with no enrollment');
 RESET ROLE;
@@ -38,6 +39,17 @@ SELECT pg_temp.expect_sign_in();
 SELECT set_config('webos_files.key_y',repeat('b',43),true) \g /dev/null
 RESET ROLE;
 
+INSERT INTO webos_files.command_only_account VALUES (:'owner');
+SET LOCAL ROLE :"files_role";
+SELECT pg_temp.require(NOT webos_files.preview_available('qa-release'), 'command-only account cannot inherit general release');
+RESET ROLE;
+INSERT INTO webos_files.app_preview VALUES ('qa-release',:'owner');
+SET LOCAL ROLE :"files_role";
+SELECT pg_temp.require(webos_files.preview_available('qa-release'), 'explicit previews still apply to the approved app');
+RESET ROLE;
+DELETE FROM webos_files.app_preview WHERE subject=:'owner';
+DELETE FROM webos_files.command_only_account WHERE subject=:'owner';
+
 UPDATE webos_identity.account SET disabled=true WHERE subject=:'owner';
 SET LOCAL ROLE :"files_role";
 SELECT pg_temp.expect_sign_in();
@@ -47,4 +59,4 @@ DELETE FROM webos_files.released_app WHERE app='qa-release';
 SET LOCAL ROLE :"files_role";
 SELECT pg_temp.require(NOT webos_files.preview_available('qa-release'), 'rollback resumes the preview-only policy');
 ROLLBACK;
-\echo Registered release, preview-only policy, wrong key, suspended account, rollback and runtime grants passed
+\echo Registered release, command-only policy, explicit previews, wrong key, suspension, rollback and runtime grants passed
