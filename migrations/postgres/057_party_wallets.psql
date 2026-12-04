@@ -1,0 +1,237 @@
+BEGIN;
+
+CREATE TABLE webos_business.transfer_mandate (
+    id uuid PRIMARY KEY,
+    business uuid NOT NULL,
+    scope uuid GENERATED ALWAYS AS (business) STORED,
+    person text NOT NULL,
+    duty text GENERATED ALWAYS AS ('pay'::text) STORED,
+    appointment_from timestamptz NOT NULL,
+    authorized_by text NOT NULL REFERENCES webos_identity.subject,
+    starts_at timestamptz NOT NULL DEFAULT statement_timestamp(),
+    expires_on date NOT NULL,
+    closed_at timestamptz,
+    spending_limit bigint NOT NULL CHECK (spending_limit BETWEEN 1 AND 9000000000000000000),
+    FOREIGN KEY (business,scope,person,duty,appointment_from)
+        REFERENCES webos_business.appointment(business,scope,person,duty,since),
+    CHECK (expires_on >= (starts_at AT TIME ZONE 'UTC')::date AND (closed_at IS NULL OR closed_at>=starts_at))
+);
+CREATE UNIQUE INDEX one_open_transfer_mandate ON webos_business.transfer_mandate(business,person) WHERE closed_at IS NULL;
+
+CREATE TABLE webos_business.transfer_signature (
+    operation bigint PRIMARY KEY REFERENCES webos_ledger.operations,
+    signer text NOT NULL REFERENCES webos_identity.subject,
+    client_reference uuid NOT NULL,
+    mandate uuid REFERENCES webos_business.transfer_mandate,
+    purpose text NOT NULL CHECK (purpose=btrim(purpose) AND length(purpose) BETWEEN 1 AND 160),
+    UNIQUE(signer,client_reference)
+);
+CREATE INDEX transfers_by_mandate ON webos_business.transfer_signature(mandate) WHERE mandate IS NOT NULL;
+
+-- Personal, payee and Treasury statements share this receipt with the party book.
+ALTER FUNCTION webos_ledger.receipt(webos_ledger.operations) RENAME TO base_receipt;
+CREATE FUNCTION webos_ledger.receipt(o webos_ledger.operations) RETURNS jsonb
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT webos_ledger.base_receipt(o) || coalesce((SELECT jsonb_build_object('authorizedBy',s.signer,
+        'signedByName',a.username,'mandate',s.mandate,'purpose',s.purpose)
+        FROM webos_business.transfer_signature s LEFT JOIN webos_identity.account a ON a.subject=s.signer
+        WHERE s.operation=o.seq),'{}'::jsonb)
+$$;
+
+CREATE VIEW webos_business.transfer_authority AS
+SELECT m.*,a.until_at AS appointment_end,
+       coalesce(p.debited,0)::bigint AS debited,
+       a.until_at IS NULL AND m.closed_at IS NULL AND m.expires_on >= (clock_timestamp() AT TIME ZONE 'UTC')::date AS active
+FROM webos_business.transfer_mandate m JOIN webos_business.appointment a
+  ON (a.business,a.scope,a.person,a.duty,a.since)=(m.business,m.scope,m.person,m.duty,m.appointment_from)
+LEFT JOIN (SELECT s.mandate,sum(o.amount+o.transfer_fee) AS debited
+    FROM webos_business.transfer_signature s JOIN webos_ledger.operations o ON o.seq=s.operation
+    WHERE s.mandate IS NOT NULL GROUP BY s.mandate) p ON p.mandate=m.id;
+
+CREATE FUNCTION webos_business.transfer_mandates_for(b uuid,who text) RETURNS jsonb
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT coalesce(jsonb_agg(jsonb_build_object('id',m.id,'person',m.person,'name',u.username,
+        'appointmentFrom',m.appointment_from,'starts',m.starts_at,'expires',m.expires_on,'closed',m.closed_at,
+        'appointmentEnded',m.appointment_end,'active',m.active,'authorizedBy',m.authorized_by,'authorizerName',a.username,
+        'limit',m.spending_limit::text,'debited',m.debited::text) ORDER BY m.starts_at DESC),'[]')
+    FROM webos_business.transfer_authority m LEFT JOIN webos_identity.account u ON u.subject=m.person
+    LEFT JOIN webos_identity.account a ON a.subject=m.authorized_by
+    WHERE m.business=b AND (m.person=who OR webos_business.owns(b,who))
+$$;
+
+ALTER FUNCTION webos_business.detail(text,uuid,uuid) RENAME TO membership_detail;
+CREATE FUNCTION webos_business.detail(person text,sid uuid,b uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE result jsonb:=webos_business.membership_detail(person,sid,b);
+BEGIN
+    RETURN result || jsonb_build_object('transferMandates',webos_business.transfer_mandates_for(b,person));
+END $$;
+
+CREATE FUNCTION webos_business.wallet_statement(who text,b uuid,lim integer,cursor_seq bigint,transfers boolean) RETURNS jsonb
+LANGUAGE plpgsql STABLE SET search_path=pg_catalog AS $$
+DECLARE owner_name text; wallet_owner text; controlling boolean:=webos_business.owns(b,who); paying boolean:=webos_business.allowed(b,b,who,'pay');
+BEGIN
+    IF NOT (controlling OR paying OR webos_business.allowed(b,b,who,'bookkeep')) THEN
+        RAISE EXCEPTION 'You have no appointment to read this wallet.' USING ERRCODE='42501'; END IF;
+    SELECT t.name,w.subject INTO STRICT owner_name,wallet_owner
+      FROM webos_business.workspace w JOIN webos_teams.business t ON t.id=w.business WHERE w.business=b;
+    RETURN webos_ledger.statement(wallet_owner,false,false,lim,cursor_seq,transfers) || jsonb_build_object(
+        'business',b,'owner',owner_name,'wallet',wallet_owner,'signer',who,'signedByName',webos_business.wallet_name(who),'isOwner',controlling,'canPay',paying,
+        'payers',coalesce((SELECT jsonb_agg(jsonb_build_object('person',a.person,'name',u.username,'from',a.since)
+            ORDER BY u.username) FROM webos_business.appointment a LEFT JOIN webos_identity.account u ON u.subject=a.person
+            WHERE controlling AND a.business=b AND a.scope=b AND a.duty='pay' AND a.until_at IS NULL
+              AND NOT webos_business.owns(b,a.person)),'[]'),
+        'mandates',webos_business.transfer_mandates_for(b,who));
+END $$;
+
+CREATE FUNCTION webos_business.mandate_command(who text,b uuid,ref uuid,req jsonb) RETURNS jsonb
+LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+DECLARE prior webos_business.command_receipt; old webos_business.transfer_mandate; target text:=req->>'person';
+    began timestamptz:=(req->>'since')::timestamptz; cap bigint; expires date; accepted timestamptz;
+    op text:=req->>'operation';
+BEGIN
+    SELECT c.* INTO prior FROM webos_business.command_receipt c WHERE (c.actor,c.reference)=(who,ref);
+    IF FOUND THEN
+        IF (prior.business,prior.request) IS DISTINCT FROM (b,req) THEN
+            RAISE EXCEPTION 'This reference belongs to a different action.' USING ERRCODE='WB409'; END IF;
+        accepted:=prior.accepted_at;
+    ELSE
+        IF webos_credit.recovery_status(who) IS NOT NULL OR NOT webos_business.owns(b,who) THEN
+            RAISE EXCEPTION 'Only a current owner can authorize a transfer mandate.' USING ERRCODE='42501'; END IF;
+        IF NOT EXISTS (SELECT FROM webos_business.appointment a WHERE
+            (a.business,a.scope,a.person,a.duty,a.since)=(b,b,target,'pay',began) AND a.until_at IS NULL)
+            OR webos_business.owns(b,target) THEN
+            RAISE EXCEPTION 'Choose an accepted whole-organization payer appointment.' USING ERRCODE='WB409'; END IF;
+        SELECT m.* INTO old FROM webos_business.transfer_mandate m WHERE (m.business,m.person)=(b,target) AND m.closed_at IS NULL;
+        IF old.id IS DISTINCT FROM (req->>'previous')::uuid THEN
+            RAISE EXCEPTION 'The spending mandate changed. Reopen the wallet to review it.' USING ERRCODE='WB409'; END IF;
+        IF old.id IS NOT NULL THEN UPDATE webos_business.transfer_mandate SET closed_at=statement_timestamp() WHERE id=old.id; END IF;
+        IF op='party-set-mandate' THEN
+            expires:=(req->>'expires')::date;cap:=(req->>'limit')::bigint;
+            IF cap NOT BETWEEN 1 AND 9000000000000000000 OR expires < (statement_timestamp() AT TIME ZONE 'UTC')::date THEN
+                RAISE EXCEPTION 'Choose a positive overall limit and a current or future expiry date.' USING ERRCODE='WB422'; END IF;
+            INSERT INTO webos_business.transfer_mandate(id,business,person,appointment_from,authorized_by,spending_limit,expires_on)
+                VALUES(ref,b,target,began,who,cap,expires);
+        ELSIF old.id IS NULL THEN RAISE EXCEPTION 'There is no current mandate to end.' USING ERRCODE='WB409';
+        END IF;
+        INSERT INTO webos_business.command_receipt(actor,reference,business,request) VALUES(who,ref,b,req) RETURNING accepted_at INTO accepted;
+    END IF;
+    RETURN jsonb_build_object('business',b,'reference',ref,'action',op,'at',accepted);
+END $$;
+
+CREATE FUNCTION webos_business.wallet_name(target text) RETURNS text
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT a.username FROM webos_identity.account a WHERE a.subject=target AND NOT a.disabled
+    UNION ALL
+    SELECT t.name FROM webos_business.workspace w JOIN webos_teams.business t ON t.id=w.business
+    WHERE w.subject=target AND EXISTS(SELECT FROM webos_business.ownership o WHERE o.business=w.business AND o.until_at IS NULL)
+$$;
+
+CREATE FUNCTION webos_business.party_payment(who text,b uuid,req jsonb,transfers boolean) RETURNS jsonb
+LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+DECLARE op text:=req->>'operation'; ref uuid:=(req->>'reference')::uuid; target text:=req->>'target';
+    payer text:=coalesce('party:'||b::text,who); purpose text:=req->>'purpose'; principal bigint:=(req->>'amount')::bigint;
+    fee bigint:=webos_ledger.transfer_price(); debit bigint; available bigint; source_name text; target_name text;
+    active_mandate webos_business.transfer_authority; signed webos_business.transfer_signature;
+    event webos_ledger.operations; reply jsonb; reason text; now_s bigint;
+BEGIN
+    IF op='party-payment-receipt' OR op='party-pay' THEN
+        SELECT s.* INTO signed FROM webos_business.transfer_signature s WHERE (s.signer,s.client_reference)=(who,ref);
+        IF FOUND THEN
+            SELECT * INTO STRICT event FROM webos_ledger.operations o WHERE o.seq=signed.operation;
+            reply:=webos_ledger.receipt(event);
+            IF op='party-pay' AND (event.subject,reply->>'recipient',event.amount,event.transfer_fee,signed.mandate,signed.purpose)
+                IS DISTINCT FROM (payer,target,principal,(req->>'fee')::bigint,(req->>'mandate')::uuid,purpose) THEN
+                RAISE EXCEPTION 'This reference belongs to a different payment.' USING ERRCODE='WB409'; END IF;
+            RETURN reply;
+        END IF;
+        IF op='party-payment-receipt' THEN RETURN '{"status":"unposted"}'::jsonb; END IF;
+    END IF;
+    IF NOT transfers OR webos_credit.recovery_status(who) IS NOT NULL THEN
+        RAISE EXCEPTION 'Wallet transfers are unavailable.' USING ERRCODE='42501'; END IF;
+    IF b IS NOT NULL THEN
+        IF NOT webos_business.allowed(b,b,who,'pay') THEN
+            RAISE EXCEPTION 'A whole-organization payer appointment is required.' USING ERRCODE='42501'; END IF;
+        IF NOT webos_business.owns(b,who) THEN
+            SELECT m.* INTO active_mandate FROM webos_business.transfer_authority m WHERE m.business=b AND m.person=who AND m.active;
+            IF NOT FOUND THEN RAISE EXCEPTION 'An active transfer mandate is required.' USING ERRCODE='42501'; END IF;
+        END IF;
+    ELSIF target NOT LIKE 'party:%' THEN
+        RAISE EXCEPTION 'Choose an organization wallet for this payment.' USING ERRCODE='WB422';
+    END IF;
+    IF op='party-pay' AND target LIKE 'user:%' THEN
+        PERFORM FROM webos_identity.account a WHERE a.subject=target AND NOT a.disabled FOR SHARE;
+        IF NOT FOUND THEN RAISE EXCEPTION 'This wallet is unavailable.' USING ERRCODE='WB422'; END IF;
+    END IF;
+    source_name:=webos_business.wallet_name(payer);target_name:=webos_business.wallet_name(target);
+    IF source_name IS NULL OR target_name IS NULL OR EXISTS(SELECT FROM webos_ledger.retired r WHERE r.subject IN (target,payer)) THEN
+        RAISE EXCEPTION 'This wallet is unavailable.' USING ERRCODE='WB422'; END IF;
+    IF target=payer OR principal IS NULL OR principal NOT BETWEEN 1 AND 9000000000000000000-fee
+        OR purpose IS NULL OR purpose<>btrim(purpose) OR length(purpose) NOT BETWEEN 1 AND 160 THEN
+        RAISE EXCEPTION 'Choose another wallet, a positive whole amount and a payment purpose.' USING ERRCODE='WB422'; END IF;
+    debit:=principal+fee;
+    SELECT coalesce((SELECT w.balance-w.held FROM webos_ledger.wallets w WHERE w.id='regular:'||payer),0) INTO available;
+    IF active_mandate.id IS NOT NULL AND debit>active_mandate.spending_limit-active_mandate.debited THEN
+        reason:='The principal and fee exceed the remaining transfer mandate.';
+    ELSIF debit>available THEN reason:='Insufficient available regular CC for the principal and fee.'; END IF;
+    IF op='party-quote' THEN
+        RETURN jsonb_build_object('sender',payer,'senderName',source_name,'recipient',target,'recipientName',target_name,
+            'signer',who,'signedByName',webos_business.wallet_name(who),'purpose',purpose,'amount',principal::text,'fee',fee::text,'totalDebit',debit::text,'available',available::text,
+            'mandate',active_mandate.id,'mandateAvailable',(active_mandate.spending_limit-active_mandate.debited)::text,'reason',reason);
+    END IF;
+    IF (req->>'fee')::bigint IS DISTINCT FROM fee OR (req->>'mandate')::uuid IS DISTINCT FROM active_mandate.id THEN
+        RAISE EXCEPTION 'The fee or mandate changed. Review the payment again.' USING ERRCODE='WB409'; END IF;
+    IF reason IS NOT NULL THEN RAISE EXCEPTION '%' ,reason USING ERRCODE='WB409'; END IF;
+    now_s:=floor(extract(epoch FROM clock_timestamp()))::bigint;
+    INSERT INTO webos_ledger.wallet(id,subject,bucket) VALUES('regular:'||target,target,'regular') ON CONFLICT(id) DO NOTHING;
+    INSERT INTO webos_ledger.operations(reference,subject,kind,amount,transfer_fee,description,status,created_at,finished_at)
+        VALUES(webos_ledger.transfer_reference(payer,ref::text),payer,'transfer',principal,fee,'Organization wallet transfer','posted',now_s,now_s)
+        RETURNING * INTO event;
+    INSERT INTO webos_ledger.movements(operation,source,destination,amount)
+        VALUES(event.seq,'regular:'||payer,'regular:'||target,principal),(event.seq,'regular:'||payer,'treasury',fee);
+    INSERT INTO webos_business.transfer_signature(operation,signer,client_reference,mandate,purpose)
+        VALUES(event.seq,who,ref,active_mandate.id,purpose);
+    RETURN webos_ledger.receipt(event);
+END $$;
+
+CREATE FUNCTION webos_business.wallet_command(person text,sid uuid,req jsonb,transfers boolean) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_business.session_actor(person,sid); op text:=req->>'operation';
+    b uuid:=(req->>'business')::uuid; ref uuid:=(req->>'reference')::uuid; recipient text; label text; wallets jsonb;
+BEGIN
+    IF req->>'resource' IS DISTINCT FROM 'ledger' OR transfers IS NULL THEN RAISE EXCEPTION 'Invalid wallet request.' USING ERRCODE='WB422'; END IF;
+    IF op='party-wallets' THEN
+        SELECT coalesce(jsonb_agg(jsonb_build_object('business',w.business,'name',t.name) ORDER BY t.name,w.business),'[]') INTO wallets
+        FROM webos_business.workspace w JOIN webos_teams.business t ON t.id=w.business WHERE webos_business.owns(w.business,who)
+            OR webos_business.allowed(w.business,w.business,who,'bookkeep') OR webos_business.allowed(w.business,w.business,who,'pay');
+        RETURN jsonb_build_object('wallets',wallets,'transfers',transfers);
+    ELSIF op='party-statement' THEN
+        RETURN webos_business.wallet_statement(who,b,coalesce((req->>'limit')::integer,50),(req->>'before')::bigint,transfers);
+    ELSIF op='party-recipient' THEN
+        IF req->>'kind'='person' THEN
+            SELECT a.subject INTO recipient FROM webos_identity.account a WHERE a.username=lower(req->>'lookup') AND NOT a.disabled;
+        ELSE recipient:='party:'||(req->>'lookup')::uuid::text; END IF;
+        label:=webos_business.wallet_name(recipient);
+        IF label IS NULL THEN RAISE EXCEPTION 'No active wallet matches that recipient.' USING ERRCODE='WB422'; END IF;
+        RETURN jsonb_build_object('subject',recipient,'name',label);
+    ELSIF op IN ('party-set-mandate','party-end-mandate','party-pay') THEN
+        PERFORM pg_advisory_xact_lock(4841,hashtext(who||ref::text));
+        IF b IS NOT NULL THEN PERFORM pg_advisory_xact_lock(4842,hashtext(b::text)); END IF;
+        IF op<>'party-pay' THEN RETURN webos_business.mandate_command(who,b,ref,req); END IF;
+        PERFORM pg_advisory_xact_lock(4833,1);
+    ELSIF op NOT IN ('party-quote','party-payment-receipt') OR op IS NULL THEN
+        RAISE EXCEPTION 'Unknown wallet action.' USING ERRCODE='WB422';
+    END IF;
+    RETURN webos_business.party_payment(who,b,req,transfers);
+END $$;
+
+REVOKE ALL ON webos_business.transfer_mandate,webos_business.transfer_signature,webos_business.transfer_authority FROM PUBLIC;
+REVOKE ALL ON FUNCTION webos_business.transfer_mandates_for(uuid,text),webos_business.detail(text,uuid,uuid),webos_ledger.receipt(webos_ledger.operations),webos_business.wallet_statement(text,uuid,integer,bigint,boolean),
+    webos_business.mandate_command(text,uuid,uuid,jsonb),webos_business.wallet_name(text),webos_business.party_payment(text,uuid,jsonb,boolean),
+    webos_business.wallet_command(text,uuid,jsonb,boolean) FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION webos_business.membership_detail(text,uuid,uuid) FROM :"management_role";
+GRANT EXECUTE ON FUNCTION webos_business.detail(text,uuid,uuid) TO :"management_role";
+GRANT USAGE ON SCHEMA webos_business TO :"ledger_role";
+GRANT EXECUTE ON FUNCTION webos_business.wallet_command(text,uuid,jsonb,boolean) TO :"ledger_role";
+
+COMMIT;
