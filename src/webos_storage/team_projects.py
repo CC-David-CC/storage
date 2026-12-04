@@ -19,11 +19,22 @@ TEAM_FIELDS = {
     'team-take': ('business','project','name','requestId'), 'team-copy': ('path',),
     'team-submit': ('business','project','path','revision','baseRevision'),
 }
+
+
 TEAM_CATALOG_FIELDS = {
     'team-app-grants': ('business','item'), 'team-app-share': ('business','item','revision','worker','permission'),
     'team-app-take': ('business','project','name','requestId'), 'team-app-copy': ('item',),
     'team-app-submit': ('business','project','item','revision','baseRevision'),
 }
+
+
+def set_worker_membership(db, team, worker, active):
+    """Apply the enrollment policy of this business and report pending invitations."""
+    if db.execute("SELECT to_regprocedure('webos_teams.worker_membership(uuid,text,boolean)') IS NOT NULL").fetchone()[0]:
+        state, = db.execute('SELECT webos_teams.worker_membership(%s,%s,%s)', (team, worker, active)).fetchone()
+        return {'active': state == 'active', 'invited': state == 'invited'}
+    db.execute('SELECT webos_teams.set_worker(%s,%s,%s)', (team, worker, active))
+    return {'active': active}
 
 
 def dispatch_project(store, principal, request, *, app, catalog_projects=False):
@@ -57,8 +68,7 @@ def dispatch_project(store, principal, request, *, app, catalog_projects=False):
             if op == 'team-member':
                 if type(request['active']) is not bool:
                     raise Denied('Expected a membership state')
-                db.execute('SELECT webos_teams.set_worker(%s,%s,%s)',(team,worker,request['active']))
-                return {'active':request['active']}
+                return set_worker_membership(db, team, worker, request['active'])
             businesses = db.execute('SELECT * FROM webos_teams.my_businesses()').fetchall()
             return {'businesses':[{'id':str(k),'name':n,'role':r} for k,n,r in businesses],
                     'projects':[{'business':str(t),'project':str(p),'name':n,'permission':a,

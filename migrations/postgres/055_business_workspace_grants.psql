@@ -1,0 +1,7 @@
+BEGIN;
+GRANT USAGE ON SCHEMA webos_business TO :"management_role";
+GRANT EXECUTE ON FUNCTION webos_teams.worker_membership(uuid,text,boolean) TO :"files_role";
+GRANT EXECUTE ON FUNCTION webos_business.catalog(text,uuid), webos_business.detail(text,uuid,uuid),
+    webos_business.change(text,uuid,uuid,uuid,jsonb), webos_business.select_context(text,uuid,uuid),
+    webos_business.opening_quote(text,uuid,uuid,text) TO :"management_role";
+COMMIT;
