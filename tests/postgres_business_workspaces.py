@@ -76,6 +76,31 @@ def verify(service):
                           (posted['charge']['reference'],)).fetchall()==[('trial:'+steward[0],'treasury',1)]
         change(owner,business,{'action':'end-appointment','scope':str(business),'assignment':'bookkeep','person':steward[0]})
         assert detail(steward,business)['statement'] is None
+        def affiliate(kind):
+            invite = change(owner, business, {'action':'invite', 'recipient':steward[2],
+                                               'kind':'affiliation', 'assignment':kind})
+            change(steward, business, {'action':'answer', 'invitation':invite['reference'], 'accept':True})
+
+        def end(actor, request, details):
+            return one('SELECT webos_business.end_affiliation(%s,%s,%s,%s,%s)',
+                       *actor[:2], business, request, Jsonb(details))
+
+        for kind in ('customer', 'supplier'):
+            affiliate(kind)
+        memberships = detail(steward, business)['affiliations']
+        supplier = next(a for a in memberships if a['relationship'] == 'supplier')
+        ending = {'action':'end-affiliation', 'relationship':'supplier', 'person':steward[0], 'since':supplier['from']}
+        end_ref = uuid4()
+        refused('42501', lambda: end(outsider, end_ref, ending))
+        receipt = end(owner, end_ref, ending)
+        affiliate('supplier')
+        assert end(owner, end_ref, ending) == receipt
+        refused('WB409', lambda: end(owner, uuid4(), ending))
+        periods = detail(steward, business)['affiliations']
+        assert sorted(a['relationship'] for a in periods if a['until'] is None) == ['customer', 'supplier']
+        ended, = (a for a in periods if a['until'] is not None)
+        assert (ended['relationship'], ended['from']) == ('supplier', supplier['from'])
+        assert sorted(a['duty'] for a in detail(steward,business)['appointments'] if a['person']==steward[0] and not a['until']) == ['manage','work']
         change(steward,business,{'action':'leave'})
         refused('42501',lambda: detail(steward,business))
         assert detail(owner,business)['statement']==posted

@@ -1,0 +1,36 @@
+BEGIN;
+
+-- End the accepted period the user reviewed, including when a person has
+-- since rejoined the same business in the same capacity.
+CREATE FUNCTION webos_business.end_affiliation(person text,sid uuid,b uuid,ref uuid,details jsonb) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_business.session_actor(person,sid); target text:=details->>'person';
+    kind text:=details->>'relationship'; started timestamptz:=(details->>'since')::timestamptz;
+    prior webos_business.command_receipt; accepted timestamptz;
+BEGIN
+    IF ref IS NULL OR b IS NULL OR details->>'action' IS DISTINCT FROM 'end-affiliation'
+        OR kind IS NULL OR kind NOT IN ('employee','resident','customer','supplier') OR started IS NULL OR target IS NULL THEN
+        RAISE EXCEPTION 'Choose an active relationship.' USING ERRCODE='WB422'; END IF;
+    PERFORM pg_advisory_xact_lock(4841,hashtext(who||ref::text));
+    PERFORM pg_advisory_xact_lock(4842,hashtext(b::text));
+    SELECT c.* INTO prior FROM webos_business.command_receipt c WHERE (c.actor,c.reference)=(who,ref);
+    IF FOUND THEN
+        IF (prior.business,prior.request) IS DISTINCT FROM (b,details) THEN
+            RAISE EXCEPTION 'This reference belongs to a different business action.' USING ERRCODE='WB409'; END IF;
+        accepted:=prior.accepted_at;
+    ELSE
+        IF webos_credit.recovery_status(who) IS NOT NULL THEN
+            RAISE EXCEPTION 'Renew to make changes in a business workspace.' USING ERRCODE='42501'; END IF;
+        IF who<>target AND NOT webos_business.owns(b,who) AND NOT webos_business.allowed(b,b,who,'manage') THEN
+            RAISE EXCEPTION 'You have no authority to end this relationship.' USING ERRCODE='42501'; END IF;
+        UPDATE webos_business.affiliation a SET until_at=statement_timestamp()
+        WHERE (a.business,a.person,a.relationship,a.since)=(b,target,kind,started) AND a.until_at IS NULL;
+        IF NOT FOUND THEN RAISE EXCEPTION 'This relationship period is no longer active.' USING ERRCODE='WB409'; END IF;
+        INSERT INTO webos_business.command_receipt(actor,reference,business,request) VALUES(who,ref,b,details) RETURNING accepted_at INTO accepted;
+    END IF;
+    RETURN jsonb_build_object('business',b,'reference',ref,'action','end-affiliation','at',accepted);
+END $$;
+REVOKE ALL ON FUNCTION webos_business.end_affiliation(text,uuid,uuid,uuid,jsonb) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION webos_business.end_affiliation(text,uuid,uuid,uuid,jsonb) TO :"management_role";
+
+COMMIT;
