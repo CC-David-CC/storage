@@ -100,6 +100,8 @@ def verify(service):
         current=wallet(bookkeeper,'party-statement',business=str(town))
         assert current['transferable']=='15000' and current['entries'][0]['authorizedBy']==signer[0]
         assert current['entries'][0]['reference']==receipt['reference'] and current['mandates']==[]
+        accounting=one('SELECT webos_business.detail(%s,%s,%s)',*bookkeeper[:2],town)['wallet']
+        assert (accounting['regular'],accounting['available'],accounting['regularHeld'],accounting['trial'])==('15000','15000','0','0')
         assert wallet(owner,'party-statement',business=str(company))['transferable']=='0'
         assert wallet(signer,'party-quote',**dict(invoice,amount='1'))['reason']
         change(owner,town,'end-appointment',scope=str(town),person=signer[0],assignment='pay')

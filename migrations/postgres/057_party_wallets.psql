@@ -64,6 +64,11 @@ CREATE FUNCTION webos_business.detail(person text,sid uuid,b uuid) RETURNS jsonb
 LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
 DECLARE result jsonb:=webos_business.membership_detail(person,sid,b);
 BEGIN
+    IF jsonb_typeof(result->'wallet')='object' THEN
+        result:=jsonb_set(result,'{wallet}',(result->'wallet') || jsonb_build_object(
+            'regularHeld',((result#>>'{wallet,regular}')::bigint-(result#>>'{wallet,available}')::bigint)::text,
+            'trial',coalesce((SELECT w.balance FROM webos_ledger.wallets w WHERE w.id='trial:party:'||b::text),0)::text));
+    END IF;
     RETURN result || jsonb_build_object('transferMandates',webos_business.transfer_mandates_for(b,person));
 END $$;
 
