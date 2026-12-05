@@ -1,0 +1,476 @@
+BEGIN;
+
+-- An accepted offer authorizes only the services listed here. A renewal
+-- preference deliberately survives expiry and withdrawal until the beneficiary
+-- chooses another sponsor or explicitly returns to self-payment.
+CREATE TABLE webos_business.service_sponsorship (
+    id uuid PRIMARY KEY,
+    payer text NOT NULL REFERENCES webos_identity.subject,
+    beneficiary text NOT NULL REFERENCES webos_identity.subject CHECK (beneficiary<>payer),
+    signer text NOT NULL REFERENCES webos_identity.subject,
+    payer_business uuid REFERENCES webos_business.workspace,
+    payer_name text NOT NULL,
+    beneficiary_name text NOT NULL,
+    renewal boolean NOT NULL,
+    opening_business uuid REFERENCES webos_business.workspace,
+    cap bigint NOT NULL CHECK (cap BETWEEN 1 AND 9000000000000000000),
+    offered_at timestamptz NOT NULL DEFAULT statement_timestamp(),
+    expires_at timestamptz NOT NULL CHECK (expires_at>offered_at),
+    accepted_at timestamptz,
+    ended_at timestamptz,
+    ended_by text REFERENCES webos_identity.subject,
+    CHECK (renewal OR opening_business IS NOT NULL),
+    CHECK ((ended_at IS NULL)=(ended_by IS NULL)),
+    CHECK (payer=coalesce('party:'||payer_business::text,signer))
+);
+CREATE INDEX sponsorship_beneficiary ON webos_business.service_sponsorship(beneficiary,offered_at);
+CREATE INDEX sponsorship_signer ON webos_business.service_sponsorship(signer,offered_at);
+CREATE INDEX sponsorship_company ON webos_business.service_sponsorship(payer_business,offered_at)
+    WHERE payer_business IS NOT NULL;
+CREATE TABLE webos_business.renewal_sponsor (
+    beneficiary text PRIMARY KEY REFERENCES webos_identity.subject,
+    sponsorship uuid NOT NULL REFERENCES webos_business.service_sponsorship
+);
+CREATE TABLE webos_business.sponsorship_command (
+    actor text REFERENCES webos_identity.subject,
+    reference uuid,
+    request jsonb NOT NULL,
+    PRIMARY KEY(actor,reference)
+);
+CREATE TABLE webos_business.sponsored_charge (
+    reference text PRIMARY KEY REFERENCES webos_ledger.operations(reference),
+    sponsorship uuid NOT NULL REFERENCES webos_business.service_sponsorship,
+    service text NOT NULL CHECK(service IN ('renewal','opening-statement'))
+);
+CREATE INDEX sponsored_charge_sponsorship ON webos_business.sponsored_charge(sponsorship,reference);
+
+CREATE FUNCTION webos_business.sponsorship_spent(agreement uuid) RETURNS numeric
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    -- Count gross posted charges against the amount the payer authorized.
+    -- A refund restores the original wallet, without extending this mandate.
+    SELECT coalesce(sum(o.amount),0) FROM webos_business.sponsored_charge c
+    JOIN webos_ledger.operations o ON o.reference=c.reference
+    WHERE c.sponsorship=agreement AND o.status IN ('held','posted')
+$$;
+
+CREATE FUNCTION webos_business.can_authorize_sponsorship(who text,b uuid) RETURNS boolean
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT b IS NULL OR (webos_business.owns(b,who) AND webos_business.allowed(b,b,who,'pay'))
+$$;
+
+CREATE FUNCTION webos_business.sponsor_active(s webos_business.service_sponsorship) RETURNS boolean
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT s.accepted_at IS NOT NULL AND s.ended_at IS NULL AND s.expires_at>statement_timestamp()
+        AND webos_business.can_authorize_sponsorship(s.signer,s.payer_business)
+        AND EXISTS (SELECT FROM webos_identity.account a WHERE a.subject=s.signer AND NOT a.disabled)
+        AND NOT EXISTS (SELECT FROM webos_ledger.retired r WHERE r.subject=s.payer)
+$$;
+
+CREATE FUNCTION webos_business.sponsor_can_charge(s webos_business.service_sponsorship,price bigint) RETURNS boolean
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT webos_business.sponsor_active(s) AND s.cap-webos_business.sponsorship_spent(s.id)>=price
+        AND EXISTS (SELECT FROM webos_ledger.wallets w WHERE w.id='regular:'||s.payer AND w.balance-w.held>=price)
+$$;
+
+CREATE FUNCTION webos_business.post_sponsored_charge(ref text, agreement uuid, recipient text, job uuid) RETURNS jsonb
+LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+DECLARE s webos_business.service_sponsorship%ROWTYPE;
+    op webos_ledger.operations%ROWTYPE;
+    unit text:=CASE WHEN job IS NULL THEN 'renewal' ELSE 'opening-statement' END;
+    price bigint:=CASE WHEN job IS NULL THEN 200 ELSE 1 END;
+    label text:=CASE WHEN job IS NULL THEN 'Four-hour renewal' ELSE 'Posted business opening statement' END;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4833,1);
+    SELECT * INTO STRICT s FROM webos_business.service_sponsorship WHERE id=agreement AND beneficiary=recipient;
+    SELECT * INTO op FROM webos_ledger.operations WHERE reference=ref;
+    IF FOUND THEN
+        IF (op.subject,op.kind,op.status,op.amount,op.description)
+            IS DISTINCT FROM (s.payer,'hold'::text,'posted'::text,price,label)
+          OR NOT EXISTS(SELECT FROM webos_business.sponsored_charge c WHERE (c.reference,c.sponsorship,c.service)=(ref,agreement,unit)) THEN
+            RAISE EXCEPTION 'This service reference already has different details.' USING ERRCODE='P4801';
+        END IF;
+        RETURN webos_ledger.receipt(op);
+    END IF;
+    IF NOT (CASE WHEN job IS NULL THEN s.renewal ELSE s.opening_business=job END) IS TRUE
+       OR NOT webos_business.sponsor_can_charge(s,price) THEN
+        RAISE EXCEPTION 'The selected sponsor cannot cover this charge.' USING ERRCODE='P4803';
+    END IF;
+    INSERT INTO webos_ledger.operations(reference,subject,kind,amount,description,status,created_at)
+      VALUES(ref,s.payer,'hold',price,label,'held',floor(extract(epoch FROM clock_timestamp()))) RETURNING * INTO op;
+    INSERT INTO webos_ledger.allocations(operation,wallet,amount) VALUES(op.seq,'regular:'||s.payer,price);
+    INSERT INTO webos_business.sponsored_charge VALUES(ref,agreement,unit);
+    RETURN webos_ledger.finish_charge(ref,s.payer,'posted');
+END $$;
+
+ALTER FUNCTION webos_ledger.receipt(webos_ledger.operations) RENAME TO receipt_with_transfer_signature;
+CREATE FUNCTION webos_ledger.receipt(o webos_ledger.operations) RETURNS jsonb
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT webos_ledger.receipt_with_transfer_signature(o)
+        || coalesce((SELECT jsonb_build_object('sponsorship',s.id,'service',c.service,
+                        'servicePayer',s.payer,'servicePayerName',s.payer_name,'beneficiary',s.beneficiary,
+                        'beneficiaryName',s.beneficiary_name,'authorizedBy',s.signer,
+                        'signedByName',a.username,'funding','regular')
+                     FROM webos_business.sponsored_charge c JOIN webos_business.service_sponsorship s ON s.id=c.sponsorship
+                     LEFT JOIN webos_identity.account a ON a.subject=s.signer
+                     WHERE c.reference=coalesce(o.related,o.reference)),'{}'::jsonb)
+$$;
+
+CREATE FUNCTION webos_ledger.renewal_receipt(actor text,due_at bigint) RETURNS jsonb
+LANGUAGE plpgsql STABLE SET search_path=pg_catalog,webos_ledger,pg_temp AS $$
+DECLARE op operations%ROWTYPE;
+BEGIN
+    SELECT * INTO op FROM operations WHERE reference='renewal:'||actor||':'||due_at;
+    IF NOT FOUND THEN RETURN NULL; END IF;
+    IF (op.kind,op.status,op.amount) IS DISTINCT FROM ('hold'::text,'posted'::text,200::bigint)
+        OR (op.subject<>actor AND NOT EXISTS(
+            SELECT FROM webos_business.sponsored_charge c JOIN webos_business.service_sponsorship s ON s.id=c.sponsorship
+            WHERE c.reference=op.reference AND c.service='renewal' AND s.beneficiary=actor AND s.payer=op.subject)) THEN
+        RAISE EXCEPTION 'Unconfirmed renewal outcome.' USING ERRCODE='P4801';
+    END IF;
+    RETURN receipt(op);
+END $$;
+
+ALTER FUNCTION webos_ledger.pay_renewal(text,bigint) RENAME TO pay_own_renewal;
+CREATE FUNCTION webos_ledger.pay_renewal(actor text,due_at bigint) RETURNS jsonb
+LANGUAGE plpgsql SET search_path=pg_catalog,webos_ledger,pg_temp AS $$
+DECLARE result jsonb; agreement uuid; ref text:='renewal:'||actor||':'||due_at;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4833,1);
+    result=renewal_receipt(actor,due_at);
+    IF result IS NOT NULL THEN RETURN result; END IF;
+    -- Spend the existing guaranteed allowance first. The accepted sponsor
+    -- covers ordinary renewals after that allowance is consumed.
+    IF EXISTS(SELECT FROM renewal_reserve WHERE subject=actor AND first_due<=due_at AND remaining>0) THEN
+        RETURN pay_own_renewal(actor,due_at);
+    END IF;
+    SELECT sponsorship INTO agreement FROM webos_business.renewal_sponsor WHERE beneficiary=actor;
+    IF FOUND THEN RETURN webos_business.post_sponsored_charge(ref,agreement,actor,NULL); END IF;
+    RETURN pay_own_renewal(actor,due_at);
+END $$;
+
+CREATE FUNCTION webos_ledger.close_unfunded_account(actor text) RETURNS jsonb
+LANGUAGE plpgsql SET search_path=pg_catalog,webos_ledger,pg_temp AS $$
+DECLARE op operations%ROWTYPE; leftover bigint; at_s bigint;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4833,1);
+    SELECT * INTO op FROM operations WHERE reference='retire:'||actor;
+    IF FOUND THEN RETURN receipt(op); END IF;
+    IF EXISTS(SELECT FROM wallets WHERE subject=actor AND held>0) THEN
+        RAISE EXCEPTION 'A credit hold is still awaiting resolution.' USING ERRCODE='P4805';
+    END IF;
+    SELECT coalesce(sum(balance),0) INTO leftover FROM wallets WHERE subject=actor AND bucket='trial';
+    at_s:=floor(extract(epoch FROM clock_timestamp()));
+    INSERT INTO retired(subject,retired_at) VALUES(actor,at_s);
+    INSERT INTO operations(reference,subject,kind,amount,description,status,created_at,finished_at)
+        VALUES('retire:'||actor,actor,'retire',leftover,'Unused trial credits returned','posted',at_s,at_s) RETURNING * INTO op;
+    IF leftover>0 THEN
+        INSERT INTO movements(operation,source,destination,amount) VALUES(op.seq,'trial:'||actor,'treasury',leftover);
+    END IF;
+    RETURN receipt(op);
+END $$;
+
+CREATE OR REPLACE FUNCTION webos_ledger.renew_or_retire(actor text,due bigint) RETURNS jsonb
+LANGUAGE plpgsql SET search_path=pg_catalog,webos_ledger,pg_temp AS $$
+DECLARE result jsonb;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4833,1);
+    SELECT receipt(o) INTO result FROM operations o WHERE o.reference='retire:'||actor;
+    IF FOUND THEN RETURN result; END IF;
+    BEGIN
+        RETURN pay_renewal(actor,due);
+    EXCEPTION WHEN SQLSTATE 'P4803' THEN
+        RETURN close_unfunded_account(actor);
+    END;
+END $$;
+
+CREATE FUNCTION webos_business.sponsorships(person text,sid uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_business.session_actor(person,sid);
+BEGIN
+    RETURN jsonb_build_object(
+        'renewalSponsor',(SELECT sponsorship FROM webos_business.renewal_sponsor WHERE beneficiary=who),
+        'agreements',coalesce((SELECT jsonb_agg(jsonb_build_object(
+            'id',s.id,'forMe',s.beneficiary=who,'payer',s.payer_name,'payerSubject',s.payer,
+            'beneficiary',s.beneficiary_name,'signer',a.username,'renewal',s.renewal,
+            'openingBusiness',s.opening_business,'openingBusinessName',b.name,
+            'cap',s.cap::text,'spent',webos_business.sponsorship_spent(s.id)::text,
+            'offeredAt',s.offered_at,'expiresAt',s.expires_at,'canSelect',webos_business.sponsor_active(s),
+            'canCoverRenewal',s.renewal AND webos_business.sponsor_can_charge(s,200),
+            'state',CASE WHEN s.ended_at IS NOT NULL THEN 'ended' WHEN s.expires_at<=statement_timestamp() THEN 'expired'
+                         WHEN s.accepted_at IS NULL THEN 'offered' WHEN webos_business.sponsor_active(s) THEN 'accepted'
+                         ELSE 'paused' END)
+            ORDER BY s.offered_at DESC,s.id)
+            FROM webos_business.service_sponsorship s LEFT JOIN webos_identity.account a ON a.subject=s.signer
+            LEFT JOIN webos_teams.business b ON b.id=s.opening_business
+            WHERE s.beneficiary=who OR (s.payer_business IS NULL AND s.signer=who)
+              OR (s.payer_business IS NOT NULL AND webos_business.can_authorize_sponsorship(who,s.payer_business))), '[]'::jsonb));
+END $$;
+
+CREATE FUNCTION webos_business.change_sponsorship(person text,sid uuid,ref uuid,details jsonb) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_business.session_actor(person,sid); action text:=details->>'action';
+    sponsor webos_business.service_sponsorship%ROWTYPE; prior jsonb; target text; payer_company uuid;
+    job uuid; renewal boolean; payer_label text; deadline timestamptz;
+BEGIN
+    IF ref IS NULL OR jsonb_typeof(details) IS DISTINCT FROM 'object' THEN
+        RAISE EXCEPTION 'A sponsorship action and reference are required.' USING ERRCODE='WB422';
+    END IF;
+    PERFORM pg_advisory_xact_lock(4833,1);
+    SELECT c.request INTO prior FROM webos_business.sponsorship_command c WHERE c.actor=who AND c.reference=ref;
+    IF FOUND THEN
+        IF prior IS DISTINCT FROM details THEN
+            RAISE EXCEPTION 'This reference belongs to a different sponsorship action.' USING ERRCODE='WB409';
+        END IF;
+        RETURN jsonb_build_object('reference',ref,'action',action);
+    END IF;
+    IF action='offer' THEN
+        IF webos_credit.recovery_status(who) IS NOT NULL THEN
+            RAISE EXCEPTION 'Renew your account before offering sponsorship.' USING ERRCODE='42501';
+        END IF;
+        SELECT a.subject INTO target FROM webos_identity.account a WHERE a.username=details->>'beneficiary' AND NOT a.disabled;
+        IF target IS NULL OR target=who THEN
+            RAISE EXCEPTION 'Choose another registered person.' USING ERRCODE='WB422';
+        END IF;
+        payer_company=(details->>'payerBusiness')::uuid;
+        job=(details->>'openingBusiness')::uuid;
+        renewal=(details->>'renewal')::boolean;
+        deadline=(details->>'expiresAt')::timestamptz;
+        IF deadline IS NULL OR NOT isfinite(deadline) OR deadline<=statement_timestamp()
+            OR renewal IS NULL OR (NOT renewal AND job IS NULL) THEN
+            RAISE EXCEPTION 'Choose covered services and a future expiration.' USING ERRCODE='WB422';
+        END IF;
+        IF NOT webos_business.can_authorize_sponsorship(who,payer_company)
+            OR (job IS NOT NULL AND (NOT webos_business.participates(job,who) OR NOT webos_business.allowed(job,job,target,'bookkeep'))) THEN
+            RAISE EXCEPTION 'Authority is required for the selected payer and business service.' USING ERRCODE='42501';
+        END IF;
+        SELECT coalesce((SELECT b.name FROM webos_teams.business b WHERE b.id=payer_company),a.username)
+            INTO STRICT payer_label FROM webos_identity.account a WHERE a.subject=who;
+        INSERT INTO webos_business.service_sponsorship(id,payer,beneficiary,signer,payer_business,payer_name,
+            beneficiary_name,renewal,opening_business,cap,expires_at)
+        VALUES(ref,coalesce('party:'||payer_company::text,who),target,who,payer_company,payer_label,
+            details->>'beneficiary',renewal,job,(details->>'cap')::bigint,deadline);
+    ELSIF action='self-pay' THEN
+        DELETE FROM webos_business.renewal_sponsor WHERE beneficiary=who;
+    ELSIF action IN ('accept','select','end') THEN
+        SELECT * INTO sponsor FROM webos_business.service_sponsorship s WHERE s.id=(details->>'agreement')::uuid
+            AND (s.beneficiary=who OR (action='end' AND (s.payer=who OR
+                (s.payer_business IS NOT NULL AND webos_business.can_authorize_sponsorship(who,s.payer_business)))));
+        IF NOT FOUND THEN RAISE EXCEPTION 'This sponsorship is unavailable.' USING ERRCODE='42501'; END IF;
+        IF action='accept' THEN
+            IF sponsor.ended_at IS NOT NULL OR sponsor.expires_at<=statement_timestamp() THEN
+                RAISE EXCEPTION 'This sponsorship offer has ended.' USING ERRCODE='WB409';
+            END IF;
+            UPDATE webos_business.service_sponsorship SET accepted_at=coalesce(accepted_at,statement_timestamp()) WHERE id=sponsor.id;
+        ELSIF action='select' THEN
+            IF NOT sponsor.renewal OR NOT webos_business.sponsor_active(sponsor) THEN
+                RAISE EXCEPTION 'Accept a current renewal sponsorship before selecting it.' USING ERRCODE='WB409';
+            END IF;
+            INSERT INTO webos_business.renewal_sponsor VALUES(who,sponsor.id)
+                ON CONFLICT (beneficiary) DO UPDATE SET sponsorship=EXCLUDED.sponsorship;
+        ELSE
+            UPDATE webos_business.service_sponsorship SET ended_at=statement_timestamp(),ended_by=who
+                WHERE id=sponsor.id AND ended_at IS NULL;
+        END IF;
+    ELSE
+        RAISE EXCEPTION 'Choose a supported sponsorship action.' USING ERRCODE='WB422';
+    END IF;
+    INSERT INTO webos_business.sponsorship_command VALUES(who,ref,details);
+    RETURN jsonb_build_object('reference',ref,'action',action);
+END $$;
+
+CREATE FUNCTION webos_credit.resume_account(actor text,session_id uuid,expected_due bigint,accepted_cc integer,expected_sponsor uuid)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE now_s bigint; result jsonb; expires bigint; paid bigint; selected uuid;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4820,0);
+    now_s=floor(extract(epoch FROM clock_timestamp()));
+    PERFORM FROM webos_identity.registered_session s JOIN webos_identity.account a USING(subject)
+      WHERE s.sid=session_id AND a.subject=actor AND NOT a.disabled AND s.account_generation=a.generation
+          AND s.deadline>now_s FOR SHARE OF s,a;
+    IF NOT FOUND THEN RAISE EXCEPTION 'Sign in to resume your account.' USING ERRCODE='P4801'; END IF;
+    IF accepted_cc IS DISTINCT FROM 200 OR expected_due IS NULL THEN
+        RAISE EXCEPTION 'Review the 200 CC renewal for this period.' USING ERRCODE='P4801';
+    END IF;
+    SELECT l.paid_through INTO paid FROM webos_credit.account_lifetime l WHERE l.subject=actor FOR UPDATE;
+    SELECT w.expires INTO expires FROM webos_credit.recovery_window w WHERE w.subject=actor AND w.due=expected_due;
+    IF NOT FOUND THEN RAISE EXCEPTION 'No recovery renewal is due for this period.' USING ERRCODE='P4801'; END IF;
+    IF paid>expected_due THEN
+        result=webos_ledger.renewal_receipt(actor,expected_due);
+        IF result IS NOT NULL AND (result->>'sponsorship')::uuid IS NOT DISTINCT FROM expected_sponsor THEN
+            RETURN result;
+        END IF;
+    END IF;
+    IF expires<=now_s OR paid IS DISTINCT FROM expected_due OR paid>now_s THEN
+        RAISE EXCEPTION 'This recovery period is unavailable.' USING ERRCODE='P4801';
+    END IF;
+    SELECT sponsorship INTO selected FROM webos_business.renewal_sponsor WHERE beneficiary=actor;
+    IF selected IS DISTINCT FROM expected_sponsor THEN
+        RAISE EXCEPTION 'Review the current renewal payer before confirming.' USING ERRCODE='P4801';
+    END IF;
+    result=webos_ledger.pay_renewal(actor,expected_due);
+    IF (result->>'sponsorship')::uuid IS DISTINCT FROM expected_sponsor THEN
+        RAISE EXCEPTION 'Review the current renewal payer before confirming.' USING ERRCODE='P4801';
+    END IF;
+    IF webos_credit.process_due(actor,expected_due)<>'renewed' THEN
+        RAISE EXCEPTION 'Refresh the statement and check the renewal.' USING ERRCODE='P4801';
+    END IF;
+    RETURN result;
+END $$;
+
+CREATE OR REPLACE FUNCTION webos_credit.resume_account(actor text,session_id uuid,expected_due bigint,accepted_cc integer)
+RETURNS jsonb LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog AS $$
+    SELECT webos_credit.resume_account(actor,session_id,expected_due,accepted_cc,NULL)
+$$;
+REVOKE ALL ON FUNCTION webos_credit.resume_account(text,uuid,bigint,integer,uuid) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION webos_credit.resume_account(text,uuid,bigint,integer,uuid) TO :"ledger_role";
+
+CREATE OR REPLACE FUNCTION webos_ledger.statement_with_transfer_fees(actor text, is_operator boolean, treasury_view boolean, page_limit integer,
+                                      before_seq bigint, transfers boolean) RETURNS jsonb
+LANGUAGE plpgsql STABLE SET search_path=pg_catalog,webos_ledger,pg_temp AS $$
+DECLARE
+    balances jsonb;
+    page jsonb;
+    continuation bigint;
+BEGIN
+    IF treasury_view AND NOT is_operator THEN
+        RAISE EXCEPTION 'Treasury permission is required.' USING ERRCODE='P4801';
+    END IF;
+    IF page_limit NOT BETWEEN 1 AND 200 OR before_seq NOT BETWEEN 1 AND 9007199254740991 THEN
+        RAISE EXCEPTION 'Invalid statement page.' USING ERRCODE='P4801';
+    END IF;
+    SELECT jsonb_build_object('available',coalesce(sum(balance-held),0)::text,'balance',coalesce(sum(balance),0)::text,
+        'held',coalesce(sum(held),0)::text,'trial',coalesce(sum(balance) FILTER(WHERE bucket='trial'),0)::text,
+        'transferable',coalesce(sum(balance-held) FILTER(WHERE bucket='regular'),0)::text)
+    INTO balances FROM wallets WHERE subject IS NOT DISTINCT FROM CASE WHEN treasury_view THEN NULL ELSE actor END;
+
+    WITH visible AS (
+        SELECT o AS op, o.seq, CASE WHEN treasury_view THEN
+            (SELECT sum(CASE WHEN destination='treasury' THEN amount ELSE -amount END)
+               FROM movements m WHERE m.operation=o.seq AND (m.source='treasury' OR m.destination='treasury'))
+          WHEN sponsor.beneficiary=actor THEN 0
+          ELSE CASE o.kind WHEN 'grant' THEN o.amount WHEN 'reversal' THEN o.amount WHEN 'retire' THEN -o.amount
+            WHEN 'transfer' THEN CASE WHEN o.subject=actor THEN -o.amount-o.transfer_fee ELSE o.amount END
+            WHEN 'hold' THEN CASE WHEN o.status='posted' THEN -o.amount ELSE 0 END ELSE 0 END END AS delta
+        FROM operations o LEFT JOIN webos_business.sponsored_charge c ON c.reference=coalesce(o.related,o.reference)
+        LEFT JOIN webos_business.service_sponsorship sponsor ON sponsor.id=c.sponsorship
+        WHERE (before_seq IS NULL OR o.seq<before_seq) AND
+          ((treasury_view AND EXISTS(SELECT FROM movements m WHERE m.operation=o.seq AND
+               (m.source='treasury' OR m.destination='treasury')))
+           OR (NOT treasury_view AND (o.subject=actor OR sponsor.beneficiary=actor OR (o.kind='transfer' AND EXISTS
+               (SELECT FROM movements m WHERE m.operation=o.seq AND m.destination='regular:'||actor)))))
+        ORDER BY o.seq DESC LIMIT page_limit+1
+    ), ranked AS (SELECT *,row_number() OVER(ORDER BY seq DESC) AS position FROM visible)
+    SELECT coalesce(jsonb_agg(receipt(op) || jsonb_build_object('delta',delta::text,'description',
+        CASE WHEN (op).kind='transfer' AND treasury_view THEN 'Transfer fee received'
+             WHEN (op).kind='transfer' THEN CASE WHEN delta<0 THEN 'Transfer sent' ELSE 'Transfer received' END
+             ELSE (op).description END) ORDER BY seq DESC) FILTER(WHERE position<=page_limit),'[]'::jsonb),
+        CASE WHEN count(*)>page_limit THEN max(seq) FILTER(WHERE position=page_limit) END
+    INTO page,continuation FROM ranked;
+    RETURN balances || jsonb_build_object('treasuryAllowed',is_operator,'entries',page,'nextBefore',continuation)
+      || coalesce((SELECT jsonb_build_object('renewalSponsor',jsonb_build_object('id',s.id,
+                    'payer',s.payer_name,'canCharge',webos_business.sponsor_can_charge(s,200)))
+                   FROM webos_business.renewal_sponsor c JOIN webos_business.service_sponsorship s ON s.id=c.sponsorship
+                   WHERE NOT treasury_view AND c.beneficiary=actor),'{}'::jsonb)
+      || CASE WHEN treasury_view THEN '{"totalSupply":"9000000000000000000"}'::jsonb
+              WHEN transfers THEN jsonb_build_object('transferMinimum','1','transferFee',transfer_price()::text) ELSE '{}'::jsonb END;
+END $$;
+
+
+CREATE OR REPLACE FUNCTION webos_business.opening_quote(person text,sid uuid,b uuid,paying text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_business.session_actor(person,sid); company text; source text; sponsor webos_business.service_sponsorship%ROWTYPE;
+BEGIN
+    IF NOT webos_business.allowed(b,b,who,'bookkeep') THEN
+        RAISE EXCEPTION 'Business bookkeeping authority required.' USING ERRCODE='42501'; END IF;
+    IF paying LIKE 'sponsor:%' THEN
+        SELECT * INTO sponsor FROM webos_business.service_sponsorship s WHERE s.id=substr(paying,9)::uuid
+            AND s.beneficiary=who AND s.opening_business=b AND s.accepted_at IS NOT NULL;
+        IF NOT FOUND THEN
+            RAISE EXCEPTION 'Choose a sponsorship for this workspace.' USING ERRCODE='42501';
+        END IF;
+        RETURN jsonb_build_object('unit','opening-statement','price','1','actor',who,'actingFor',b,
+            'payer',sponsor.payer,'payerName',sponsor.payer_name,'sponsorship',sponsor.id,
+            'funding',CASE WHEN webos_business.sponsor_can_charge(sponsor,1) THEN 'regular' END);
+    END IF;
+    SELECT w.subject INTO STRICT company FROM webos_business.workspace w WHERE business=b;
+    IF paying IS NULL OR (paying<>who AND (paying<>company OR NOT webos_business.allowed(b,b,who,'pay'))) THEN
+        RAISE EXCEPTION 'Choose a payer you are authorized to charge.' USING ERRCODE='42501'; END IF;
+    SELECT bucket INTO source FROM webos_ledger.wallets WHERE subject=paying AND balance-held>=1
+      ORDER BY CASE bucket WHEN 'trial' THEN 0 ELSE 1 END LIMIT 1;
+    RETURN jsonb_build_object('unit','opening-statement','price','1','actor',who,'actingFor',b,
+        'payer',paying,'funding',source);
+END $$;
+
+CREATE OR REPLACE FUNCTION webos_business.open_book(who text,sid uuid,b uuid,ref uuid,details jsonb) RETURNS void
+LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+DECLARE project uuid; c jsonb; item jsonb; entries jsonb:=details->'lines'; idx integer:=0;
+    amount numeric; total numeric:=0; fixed text:='business-opening:'||who||':'||ref::text;
+BEGIN
+    -- An offered personal payment is explicit even when the person can also
+    -- pay for the company. A change of wallet requires a new confirmation.
+    PERFORM pg_advisory_xact_lock(4833,1);
+    c=webos_business.opening_quote(who,sid,b,coalesce('sponsor:'||(details->>'sponsorship'),details->>'payer'));
+    IF c->>'payer' IS DISTINCT FROM details->>'payer' OR c->>'sponsorship' IS DISTINCT FROM details->>'sponsorship'
+       OR c->>'funding' IS NULL OR c->>'funding' IS DISTINCT FROM details->>'funding'
+       OR details->>'price' IS DISTINCT FROM c->>'price' THEN
+        RAISE EXCEPTION 'Review the available funds and 1 CC opening statement charge.' USING ERRCODE='WB409'; END IF;
+    IF jsonb_typeof(entries) IS DISTINCT FROM 'array' OR jsonb_array_length(entries) NOT BETWEEN 2 AND 100 THEN
+        RAISE EXCEPTION 'Enter two to one hundred opening balances.' USING ERRCODE='WB422'; END IF;
+    SELECT w.book INTO STRICT project FROM webos_business.workspace w WHERE w.business=b;
+    IF EXISTS(SELECT FROM webos_business.opening_statement WHERE book=project) THEN
+        RAISE EXCEPTION 'This book already has an opening statement.' USING ERRCODE='WB409'; END IF;
+    INSERT INTO webos_business.opening_statement(book,currency,calendar_name,effective,entered_by,entered_name,charge_reference)
+       SELECT project,details->>'currency',details->>'calendar',(details->>'effective')::date,who,a.username,fixed
+         FROM webos_identity.account a WHERE a.subject=who;
+    FOR item IN SELECT value FROM jsonb_array_elements(entries) LOOP
+        IF jsonb_typeof(item->'amount') IS DISTINCT FROM 'string' OR item->>'amount' !~ '^-?[0-9]{1,16}([.][0-9]{1,6})?$' THEN
+            RAISE EXCEPTION 'Enter opening amounts as signed decimals with up to six places.' USING ERRCODE='WB422'; END IF;
+        amount=(item->>'amount')::numeric;total=total+amount;idx=idx+1;
+        INSERT INTO webos_business.opening_line VALUES(project,idx,item->>'account',amount);
+    END LOOP;
+    IF total<>0 THEN RAISE EXCEPTION 'Opening debits and credits must balance.' USING ERRCODE='WB422'; END IF;
+    IF c->>'sponsorship' IS NOT NULL THEN
+        PERFORM webos_business.post_sponsored_charge(fixed,(c->>'sponsorship')::uuid,who,b);
+    ELSE
+        PERFORM webos_ledger.reserve_charge(fixed,c->>'payer',1,'Posted business opening statement');
+        PERFORM webos_ledger.finish_charge(fixed,c->>'payer','posted');
+    END IF;
+    IF NOT EXISTS(SELECT FROM webos_ledger.operations o JOIN webos_ledger.allocations a ON a.operation=o.seq
+                  WHERE o.reference=fixed AND o.status='posted' AND a.wallet=(c->>'funding')||':'||(c->>'payer') AND a.amount=1) THEN
+        RAISE EXCEPTION 'Review the funding wallet for this action.' USING ERRCODE='WB409'; END IF;
+    INSERT INTO webos_business.service_charge VALUES(fixed,b,who,c->>'payer','opening-statement',c->>'funding');
+END $$;
+
+ALTER FUNCTION webos_business.detail(text,uuid,uuid) RENAME TO workspace_detail_with_wallets;
+CREATE FUNCTION webos_business.detail(person text,sid uuid,b uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE result jsonb:=webos_business.workspace_detail_with_wallets(person,sid,b); sponsor jsonb;
+BEGIN
+    IF result->>'canKeepBooks'='true' THEN
+        SELECT coalesce(jsonb_agg(jsonb_build_object('id',s.id,'payer',s.payer_name) ORDER BY s.offered_at DESC,s.id),'[]')
+            INTO sponsor FROM webos_business.service_sponsorship s
+            WHERE s.beneficiary=person AND s.opening_business=b AND webos_business.sponsor_active(s);
+        result=result||jsonb_build_object('openingSponsors',sponsor);
+        SELECT jsonb_build_object('payerName',s.payer_name,'sponsorship',s.id,'beneficiary',s.beneficiary_name)
+            INTO sponsor FROM webos_business.sponsored_charge c JOIN webos_business.service_sponsorship s ON s.id=c.sponsorship
+            WHERE c.reference=result#>>'{statement,charge,reference}';
+        IF FOUND THEN
+            result=jsonb_set(result,'{statement,charge}',(result#>'{statement,charge}')||sponsor);
+        END IF;
+    END IF;
+    RETURN result;
+END $$;
+REVOKE ALL ON FUNCTION webos_business.detail(text,uuid,uuid),
+    webos_business.workspace_detail_with_wallets(text,uuid,uuid) FROM PUBLIC, :"management_role";
+GRANT EXECUTE ON FUNCTION webos_business.detail(text,uuid,uuid) TO :"management_role";
+
+REVOKE ALL ON FUNCTION webos_business.sponsorship_spent(uuid),webos_business.can_authorize_sponsorship(text,uuid),
+    webos_business.sponsor_active(webos_business.service_sponsorship),
+    webos_business.sponsor_can_charge(webos_business.service_sponsorship,bigint),
+    webos_business.post_sponsored_charge(text,uuid,text,uuid),
+    webos_ledger.receipt(webos_ledger.operations),webos_ledger.renewal_receipt(text,bigint),
+    webos_ledger.pay_renewal(text,bigint),webos_ledger.close_unfunded_account(text),
+    webos_business.sponsorships(text,uuid),webos_business.change_sponsorship(text,uuid,uuid,jsonb) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION webos_business.sponsorships(text,uuid),
+    webos_business.change_sponsorship(text,uuid,uuid,jsonb) TO :"management_role";
+COMMIT;
