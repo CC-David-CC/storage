@@ -1,0 +1,331 @@
+BEGIN;
+
+CREATE TABLE webos_mail.delivery_batch (
+    id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    actor text NOT NULL REFERENCES webos_identity.subject,
+    reference uuid NOT NULL,
+    payer text NOT NULL REFERENCES webos_identity.subject,
+    workspace uuid REFERENCES webos_business.workspace,
+    direction text NOT NULL CHECK (direction IN ('outbound','inbound')),
+    message_digest text NOT NULL CHECK (message_digest ~ '^[0-9a-f]{64}$'),
+    -- The gateway supplies opaque recipient keys, never message or address text.
+    routes jsonb NOT NULL CHECK (jsonb_typeof(routes)='array' AND jsonb_array_length(routes) BETWEEN 1 AND 100),
+    budget_day date NOT NULL DEFAULT (statement_timestamp() AT TIME ZONE 'UTC')::date,
+    created_at timestamptz NOT NULL DEFAULT statement_timestamp(),
+    dispatch_at timestamptz,
+    submission text,
+    response jsonb CHECK (response IS NULL OR (jsonb_typeof(response)='object' AND octet_length(response::text)<=262144)),
+    UNIQUE (actor,direction,reference),
+    CHECK (payer=coalesce('party:'||workspace::text,actor)),
+    CHECK (direction='outbound' OR workspace IS NULL)
+);
+CREATE TABLE webos_mail.billable_delivery (
+    batch uuid REFERENCES webos_mail.delivery_batch,
+    recipient_key text CHECK (recipient_key ~ '^[0-9a-f]{64}$'),
+    unit text NOT NULL CHECK (unit IN ('local','relay','inbound')),
+    reference text GENERATED ALWAYS AS ('mail:'||batch::text||':'||recipient_key) STORED
+        UNIQUE REFERENCES webos_ledger.operations(reference) DEFERRABLE INITIALLY DEFERRED,
+    outcome text CHECK (outcome IN ('local-delivery','relay-accepted','relay-rejected','relay-attempted',
+        'inbound-accepted','rejected-before-relay')),
+    evidence text,
+    PRIMARY KEY (batch,recipient_key),
+    CHECK ((outcome IS NULL)=(evidence IS NULL)),
+    CHECK (outcome IS NULL OR outcome='rejected-before-relay' OR (unit,outcome) IN
+          (('local','local-delivery'),('relay','relay-accepted'),('relay','relay-rejected'),
+           ('relay','relay-attempted'),('inbound','inbound-accepted')))
+);
+CREATE TABLE webos_mail.relay_observation (
+    batch uuid,
+    recipient_key text,
+    evidence text,
+    outcome text NOT NULL CHECK (outcome IN ('relay-accepted','relay-rejected','bounce')),
+    observed_at timestamptz NOT NULL DEFAULT statement_timestamp(),
+    PRIMARY KEY(batch,recipient_key,evidence),
+    FOREIGN KEY(batch,recipient_key) REFERENCES webos_mail.billable_delivery
+);
+CREATE TABLE webos_mail.inbound_spending (
+    subject text PRIMARY KEY REFERENCES webos_identity.subject,
+    daily_cap integer NOT NULL CHECK (daily_cap>=0),
+    changed_at timestamptz NOT NULL DEFAULT statement_timestamp()
+);
+CREATE INDEX delivery_inbound_budget ON webos_mail.delivery_batch(actor,budget_day) WHERE direction='inbound';
+
+CREATE FUNCTION webos_mail.delivery_price(unit text) RETURNS bigint
+LANGUAGE sql IMMUTABLE STRICT SET search_path=pg_catalog AS $$
+    SELECT CASE unit WHEN 'relay' THEN 100 WHEN 'local' THEN 1 WHEN 'inbound' THEN 1 END::bigint
+$$;
+
+CREATE FUNCTION webos_mail.delivery_label(unit text) RETURNS text
+LANGUAGE sql IMMUTABLE STRICT SET search_path=pg_catalog AS $$
+    SELECT CASE unit WHEN 'relay' THEN 'Outside mail relay'
+                     WHEN 'local' THEN 'Local mail delivery' WHEN 'inbound' THEN 'Outside mail received' END
+$$;
+
+CREATE FUNCTION webos_mail.delivery_statement(batch_id uuid) RETURNS jsonb
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT jsonb_build_object('id',b.id,'reference',b.reference,
+        'actor',b.actor,'payer',b.payer,'direction',b.direction,'submission',b.submission,
+        'dispatchStarted',b.dispatch_at IS NOT NULL,'submissionResponse',b.response,
+        'quote',sum(o.amount)::text,
+        'held',coalesce(sum(o.amount) FILTER (WHERE o.status='held'),0)::text,
+        'charged',coalesce(sum(o.amount) FILTER (WHERE o.status='posted'),0)::text,
+        'released',coalesce(sum(o.amount) FILTER (WHERE o.status='released'),0)::text,
+        'deliveries',jsonb_agg(jsonb_build_object('key',d.recipient_key,'unit',d.unit,
+            'price',o.amount::text,'status',o.status,'outcome',d.outcome,'reference',d.reference,
+            'relayResult',(SELECT r.outcome FROM webos_mail.relay_observation r
+                WHERE (r.batch,r.recipient_key)=(d.batch,d.recipient_key)
+                ORDER BY r.observed_at DESC,r.evidence DESC LIMIT 1))
+            ORDER BY d.recipient_key))
+    FROM webos_mail.delivery_batch b JOIN webos_mail.billable_delivery d ON d.batch=b.id
+    JOIN webos_ledger.operations o ON o.reference=d.reference WHERE b.id=batch_id GROUP BY b.id
+$$;
+
+CREATE FUNCTION webos_mail.granted(who text, capability text) RETURNS boolean
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT EXISTS (SELECT FROM webos_management.am_mail_binding b
+        JOIN webos_identity.account a USING(subject) WHERE b.subject=who AND NOT a.disabled)
+        AND NOT EXISTS (SELECT FROM webos_management.am_retiring r WHERE r.subject=who)
+        AND NOT EXISTS (SELECT wanted.setting FROM unnest(ARRAY['mailbox',capability]) wanted(setting)
+            WHERE NOT EXISTS (SELECT FROM webos_management.am_requested_mail r WHERE (r.subject,r.setting)=(who,wanted.setting))
+               OR NOT EXISTS (SELECT FROM webos_management.am_applied_mail a WHERE (a.subject,a.setting)=(who,wanted.setting)))
+$$;
+
+CREATE FUNCTION webos_mail.reserve_destinations(b webos_mail.delivery_batch) RETURNS jsonb
+LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+DECLARE route jsonb; charge webos_mail.billable_delivery%ROWTYPE;
+BEGIN
+    FOR route IN SELECT value FROM jsonb_array_elements(b.routes) LOOP
+        INSERT INTO webos_mail.billable_delivery(batch,recipient_key,unit)
+            VALUES(b.id,route->>'key',route->>'unit') RETURNING * INTO charge;
+        PERFORM webos_ledger.reserve_charge(charge.reference,b.payer,
+            webos_mail.delivery_price(charge.unit),webos_mail.delivery_label(charge.unit));
+    END LOOP;
+    RETURN webos_mail.delivery_statement(b.id);
+END $$;
+
+CREATE FUNCTION webos_mail.outbound_funding(person text,sid uuid,business uuid,price bigint) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_business.session_actor(person,sid); payer text:=coalesce('party:'||business::text,who);
+    sender_name text; trial bigint; regular bigint;
+BEGIN
+    IF price IS NULL OR price NOT BETWEEN 1 AND 10000 THEN
+        RAISE EXCEPTION 'A valid delivery quote is required.' USING ERRCODE='P4801';
+    END IF;
+    IF business IS NOT NULL AND NOT webos_business.allowed(business,business,who,'pay') THEN
+        RAISE EXCEPTION 'Choose an organization you can pay for.' USING ERRCODE='42501';
+    END IF;
+    sender_name:=webos_business.wallet_name(payer);
+    SELECT coalesce(max(w.balance-w.held) FILTER (WHERE w.bucket='trial'),0),
+        coalesce(max(w.balance-w.held) FILTER (WHERE w.bucket='regular'),0)
+        INTO trial,regular FROM webos_ledger.wallets w WHERE w.subject=payer;
+    RETURN jsonb_build_object('payer',payer,'payerName',sender_name,
+        'trial',least(price,trial)::text,'regular',least(regular,greatest(0,price-trial))::text,
+        'available',trial::numeric+regular>=price);
+END $$;
+
+CREATE FUNCTION webos_mail.outbound_payers(person text,sid uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_business.session_actor(person,sid);
+BEGIN
+    RETURN coalesce((SELECT jsonb_agg(jsonb_build_object('id',w.business,'name',t.name) ORDER BY t.name,w.business)
+        FROM webos_business.workspace w JOIN webos_teams.business t ON t.id=w.business
+        WHERE webos_business.allowed(w.business,w.business,who,'pay')),'[]');
+END $$;
+
+CREATE FUNCTION webos_mail.reserve_outbound(person text,sid uuid,request_id uuid,digest text,
+    business uuid,recipients jsonb,confirmed_price bigint,confirmed_funding jsonb DEFAULT NULL) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_business.session_actor(person,sid); b webos_mail.delivery_batch%ROWTYPE;
+    route jsonb; delivery_count bigint; distinct_count bigint; required_price bigint;
+BEGIN
+    IF request_id IS NULL OR digest IS NULL OR digest !~ '^[0-9a-f]{64}$'
+        OR jsonb_typeof(recipients) IS DISTINCT FROM 'array'
+        OR jsonb_array_length(recipients) NOT BETWEEN 1 AND 100 THEN
+        RAISE EXCEPTION 'Review the message and its delivery quote.' USING ERRCODE='P4801';
+    END IF;
+    FOR route IN SELECT value FROM jsonb_array_elements(recipients) LOOP
+        IF jsonb_typeof(route)<>'object' OR route-ARRAY['key','unit']<>'{}' OR jsonb_typeof(route->'key')<>'string'
+            OR (route->>'unit' IN ('local','relay')) IS NOT TRUE OR (route->>'key' ~ '^[0-9a-f]{64}$') IS NOT TRUE THEN
+            RAISE EXCEPTION 'The confirmed delivery destinations are invalid.' USING ERRCODE='P4801';
+        END IF;
+    END LOOP;
+    SELECT count(*),count(DISTINCT value->>'key'),sum(webos_mail.delivery_price(value->>'unit'))
+        INTO delivery_count,distinct_count,required_price FROM jsonb_array_elements(recipients);
+    IF delivery_count<>distinct_count OR required_price IS DISTINCT FROM confirmed_price THEN
+        RAISE EXCEPTION 'Review the current delivery quote.' USING ERRCODE='P4801';
+    END IF;
+
+    PERFORM pg_advisory_xact_lock(4833,1);
+    SELECT * INTO b FROM webos_mail.delivery_batch q WHERE (q.actor,q.direction,q.reference)=(who,'outbound',request_id);
+    IF FOUND THEN
+        IF (b.workspace,b.message_digest,b.routes) IS DISTINCT FROM (business,digest,recipients) THEN
+            RAISE EXCEPTION 'This delivery reference belongs to a different message.' USING ERRCODE='P4801';
+        END IF;
+        RETURN webos_mail.delivery_statement(b.id);
+    END IF;
+    IF webos_credit.recovery_status(who) IS NOT NULL
+        OR (business IS NOT NULL AND NOT webos_business.allowed(business,business,who,'pay'))
+        OR (recipients @> '[{"unit":"local"}]' AND NOT webos_mail.granted(who,'send_local'))
+        OR (recipients @> '[{"unit":"relay"}]' AND NOT webos_mail.granted(who,'send_external')) THEN
+        RAISE EXCEPTION 'This mailbox or payer lacks the required delivery authority.' USING ERRCODE='42501';
+    END IF;
+    IF confirmed_funding IS NOT NULL AND confirmed_funding IS DISTINCT FROM webos_mail.outbound_funding(person,sid,business,confirmed_price) THEN
+        RAISE EXCEPTION 'The funding wallet changed. Review the current delivery quote.' USING ERRCODE='P4801';
+    END IF;
+    INSERT INTO webos_mail.delivery_batch(actor,reference,payer,workspace,direction,message_digest,routes)
+        VALUES(who,request_id,coalesce('party:'||business::text,who),business,'outbound',digest,recipients)
+        RETURNING * INTO b;
+    RETURN webos_mail.reserve_destinations(b);
+END $$;
+
+CREATE FUNCTION webos_mail.outbound_statement(person text,sid uuid,request_id uuid) RETURNS jsonb
+LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog AS $$
+    SELECT webos_mail.delivery_statement(b.id) FROM webos_mail.delivery_batch b
+    WHERE (b.actor,b.direction,b.reference)=(webos_business.session_actor(person,sid),'outbound',request_id)
+$$;
+
+CREATE FUNCTION webos_mail.set_inbound_budget(person text,sid uuid,cap integer) RETURNS integer
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_business.session_actor(person,sid);
+BEGIN
+    IF cap IS NULL OR cap<0 THEN RAISE EXCEPTION 'Enter a whole daily receiving limit.' USING ERRCODE='P4801'; END IF;
+    IF cap>0 AND NOT webos_mail.granted(who,'receive_external') THEN
+        RAISE EXCEPTION 'Approve outside mail for this mailbox first.' USING ERRCODE='42501';
+    END IF;
+    PERFORM pg_advisory_xact_lock(4833,1);
+    INSERT INTO webos_mail.inbound_spending VALUES(who,cap,statement_timestamp())
+        ON CONFLICT (subject) DO UPDATE SET daily_cap=excluded.daily_cap,changed_at=excluded.changed_at;
+    RETURN cap;
+END $$;
+
+CREATE FUNCTION webos_mail.reserve_inbound(recipient text,request_id uuid,digest text,screened boolean) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE b webos_mail.delivery_batch%ROWTYPE; cap integer; consumed bigint;
+BEGIN
+    IF screened IS DISTINCT FROM TRUE THEN RETURN NULL; END IF;
+    IF request_id IS NULL OR digest IS NULL OR digest !~ '^[0-9a-f]{64}$' THEN
+        RAISE EXCEPTION 'A screened mail delivery reference is required.' USING ERRCODE='P4801';
+    END IF;
+    PERFORM pg_advisory_xact_lock(4833,1);
+    SELECT * INTO b FROM webos_mail.delivery_batch q WHERE (q.actor,q.direction,q.reference)=(recipient,'inbound',request_id);
+    IF FOUND THEN
+        IF b.message_digest<>digest THEN
+            RAISE EXCEPTION 'This delivery reference belongs to different mail.' USING ERRCODE='P4801';
+        END IF;
+        RETURN webos_mail.delivery_statement(b.id);
+    END IF;
+    SELECT daily_cap INTO cap FROM webos_mail.inbound_spending WHERE subject=recipient;
+    IF NOT FOUND OR cap=0 OR NOT webos_mail.granted(recipient,'receive_external')
+        OR webos_credit.recovery_status(recipient) IS NOT NULL THEN RETURN NULL; END IF;
+    SELECT count(*) INTO consumed FROM webos_mail.delivery_batch q JOIN webos_mail.billable_delivery d ON d.batch=q.id
+        JOIN webos_ledger.operations o ON o.reference=d.reference
+        WHERE (q.actor,q.direction,q.budget_day)=(recipient,'inbound',(statement_timestamp() AT TIME ZONE 'UTC')::date)
+          AND o.status IN ('held','posted');
+    IF consumed>=cap THEN RETURN NULL; END IF;
+    BEGIN
+        INSERT INTO webos_mail.delivery_batch(actor,reference,payer,direction,message_digest,routes)
+        VALUES(recipient,request_id,recipient,'inbound',digest,jsonb_build_array(jsonb_build_object('key',digest,'unit','inbound')))
+        RETURNING * INTO b;
+        RETURN webos_mail.reserve_destinations(b);
+    EXCEPTION WHEN SQLSTATE 'P4803' THEN RETURN NULL;
+    END;
+END $$;
+
+CREATE FUNCTION webos_mail.claim_dispatch(batch_id uuid) RETURNS boolean
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+BEGIN
+    UPDATE webos_mail.delivery_batch b SET dispatch_at=statement_timestamp()
+        WHERE b.id=batch_id AND b.direction='outbound' AND b.dispatch_at IS NULL
+        AND EXISTS(SELECT FROM webos_mail.billable_delivery d WHERE d.batch=b.id AND d.outcome IS NULL);
+    RETURN FOUND;
+END $$;
+
+CREATE FUNCTION webos_mail.record_submission(batch_id uuid,submission_id text,native_response jsonb DEFAULT NULL) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE b webos_mail.delivery_batch%ROWTYPE;
+BEGIN
+    IF (submission_id IS NULL AND native_response IS NULL)
+        OR (submission_id IS NOT NULL AND submission_id !~ '^[A-Za-z0-9_:-]{1,128}$') THEN
+        RAISE EXCEPTION 'A valid mail submission reference is required.' USING ERRCODE='P4801';
+    END IF;
+    SELECT * INTO b FROM webos_mail.delivery_batch WHERE id=batch_id AND direction='outbound' AND dispatch_at IS NOT NULL FOR UPDATE;
+    IF NOT FOUND OR (b.submission IS NOT NULL AND submission_id IS NOT NULL AND b.submission<>submission_id)
+        OR (b.response IS NOT NULL AND native_response IS NOT NULL AND b.response<>native_response) THEN
+        RAISE EXCEPTION 'This mail delivery has a different submission reference.' USING ERRCODE='P4801';
+    END IF;
+    UPDATE webos_mail.delivery_batch SET submission=coalesce(submission,submission_id),
+        response=coalesce(response,native_response) WHERE id=batch_id;
+    RETURN webos_mail.delivery_statement(batch_id);
+END $$;
+
+CREATE FUNCTION webos_mail.finish_delivery(batch_id uuid,target text,observation text,source_reference text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE b webos_mail.delivery_batch%ROWTYPE; d webos_mail.billable_delivery%ROWTYPE;
+BEGIN
+    IF source_reference IS NULL OR source_reference !~ '^[A-Za-z0-9_:.@/-]{1,200}$' THEN
+        RAISE EXCEPTION 'A verified delivery observation is required.' USING ERRCODE='P4801';
+    END IF;
+    PERFORM pg_advisory_xact_lock(4833,1);
+    SELECT * INTO b FROM webos_mail.delivery_batch WHERE id=batch_id;
+    SELECT * INTO d FROM webos_mail.billable_delivery WHERE (batch,recipient_key)=(batch_id,target);
+    IF NOT FOUND OR (observation IN ('rejected-before-relay','local-delivery','relay-accepted','relay-rejected',
+        'relay-attempted','inbound-accepted','bounce')) IS NOT TRUE
+        OR (observation<>'rejected-before-relay' AND (d.unit,observation) NOT IN
+           (('local','local-delivery'),('relay','relay-accepted'),('relay','relay-rejected'),
+            ('relay','relay-attempted'),('relay','bounce'),('inbound','inbound-accepted'))) THEN
+        RAISE EXCEPTION 'The observation does not identify an eligible mail delivery.' USING ERRCODE='P4801';
+    END IF;
+    IF d.outcome IS NOT NULL THEN
+        IF observation=d.outcome THEN RETURN webos_mail.delivery_statement(batch_id); END IF;
+        IF d.outcome IN ('relay-attempted','relay-accepted','relay-rejected')
+            AND observation IN ('relay-accepted','relay-rejected','bounce') THEN
+            INSERT INTO webos_mail.relay_observation(batch,recipient_key,evidence,outcome)
+                VALUES(batch_id,target,source_reference,observation) ON CONFLICT DO NOTHING;
+            IF NOT EXISTS(SELECT FROM webos_mail.relay_observation r
+                WHERE (r.batch,r.recipient_key,r.evidence,r.outcome)=(batch_id,target,source_reference,observation)) THEN
+                RAISE EXCEPTION 'This relay observation already has a different result.' USING ERRCODE='P4801';
+            END IF;
+            RETURN webos_mail.delivery_statement(batch_id);
+        END IF;
+        RAISE EXCEPTION 'This delivery already has a different final result.' USING ERRCODE='P4801';
+    END IF;
+    IF observation='bounce' OR (b.direction='outbound' AND b.dispatch_at IS NULL AND observation<>'rejected-before-relay') THEN
+        RAISE EXCEPTION 'Record the mail acceptance before recording its outcome.' USING ERRCODE='P4801';
+    END IF;
+    UPDATE webos_mail.billable_delivery SET outcome=observation,evidence=source_reference WHERE (batch,recipient_key)=(batch_id,target);
+    PERFORM webos_ledger.finish_charge(d.reference,b.payer,
+        CASE observation WHEN 'rejected-before-relay' THEN 'released' ELSE 'posted' END);
+    RETURN webos_mail.delivery_statement(batch_id);
+END $$;
+
+ALTER FUNCTION webos_ledger.receipt(webos_ledger.operations) RENAME TO receipt_with_sponsorships;
+CREATE FUNCTION webos_ledger.receipt(o webos_ledger.operations) RETURNS jsonb
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT webos_ledger.receipt_with_sponsorships(o)
+        ||coalesce((SELECT jsonb_build_object('mailJob',b.reference,'mailUnit',d.unit,'mailOutcome',d.outcome,
+            'servicePayer',b.payer,'authorizedBy',b.actor,'mailFunding',
+                (SELECT jsonb_object_agg(w.bucket,a.amount::text) FROM webos_ledger.allocations a
+                    JOIN webos_ledger.wallet w ON w.id=a.wallet WHERE a.operation=charge.seq))
+            FROM webos_mail.billable_delivery d JOIN webos_mail.delivery_batch b ON b.id=d.batch
+            JOIN webos_ledger.operations charge ON charge.reference=d.reference
+            WHERE d.reference=coalesce(o.related,o.reference)),'{}'::jsonb)
+$$;
+
+REVOKE ALL ON webos_mail.delivery_batch,webos_mail.billable_delivery,webos_mail.relay_observation,webos_mail.inbound_spending FROM PUBLIC;
+REVOKE ALL ON FUNCTION webos_mail.delivery_price(text),webos_mail.delivery_label(text),
+    webos_mail.delivery_statement(uuid),webos_mail.granted(text,text),
+    webos_mail.reserve_destinations(webos_mail.delivery_batch),
+    webos_mail.outbound_funding(text,uuid,uuid,bigint),webos_mail.outbound_payers(text,uuid),
+    webos_mail.reserve_outbound(text,uuid,uuid,text,uuid,jsonb,bigint,jsonb),
+    webos_mail.outbound_statement(text,uuid,uuid),
+    webos_mail.set_inbound_budget(text,uuid,integer),webos_mail.reserve_inbound(text,uuid,text,boolean),
+    webos_mail.claim_dispatch(uuid),webos_mail.record_submission(uuid,text,jsonb),
+    webos_mail.finish_delivery(uuid,text,text,text),webos_ledger.receipt(webos_ledger.operations) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION webos_mail.outbound_funding(text,uuid,uuid,bigint),webos_mail.outbound_payers(text,uuid),
+    webos_mail.reserve_outbound(text,uuid,uuid,text,uuid,jsonb,bigint,jsonb),
+    webos_mail.outbound_statement(text,uuid,uuid),webos_mail.set_inbound_budget(text,uuid,integer) TO :"mail_role";
+GRANT USAGE ON SCHEMA webos_mail TO :"mail_role", :"mail_worker_role";
+GRANT EXECUTE ON FUNCTION webos_mail.reserve_inbound(text,uuid,text,boolean),webos_mail.claim_dispatch(uuid),
+    webos_mail.record_submission(uuid,text,jsonb),webos_mail.finish_delivery(uuid,text,text,text) TO :"mail_worker_role";
+
+COMMIT;
