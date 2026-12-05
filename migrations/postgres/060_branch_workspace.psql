@@ -1,0 +1,243 @@
+BEGIN;
+
+-- Branch authority follows the company's scope, independent of the people
+-- holding its appointments. Personal source files can retire independently.
+CREATE TABLE webos_business.branch_source (
+    author text REFERENCES webos_identity.subject,
+    item uuid,
+    native_branch text CHECK (native_branch ~ '^[A-Za-z0-9_-]{0,64}$'),
+    business uuid NOT NULL,
+    scope uuid NOT NULL,
+    PRIMARY KEY (author,item,native_branch),
+    FOREIGN KEY (business,scope) REFERENCES webos_business.scope,
+    CHECK (business<>scope)
+);
+
+CREATE TABLE webos_business.branch_edition (
+    id uuid PRIMARY KEY,
+    business uuid NOT NULL,
+    scope uuid NOT NULL,
+    app text NOT NULL CHECK (app IN ('accounting','property-management','field-service')),
+    edition bigint NOT NULL CHECK (edition>0),
+    author text NOT NULL,
+    item uuid NOT NULL,
+    source_revision text NOT NULL,
+    native_branch text NOT NULL,
+    title text NOT NULL,
+    digest text NOT NULL REFERENCES webos_files.content,
+    size bigint NOT NULL CHECK (size BETWEEN 1 AND 134217728),
+    previous uuid REFERENCES webos_business.branch_edition,
+    posted_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    UNIQUE (business,scope,app,edition),
+    UNIQUE (business,scope,id),
+    FOREIGN KEY (business,scope) REFERENCES webos_business.scope,
+    FOREIGN KEY (author,item,native_branch) REFERENCES webos_business.branch_source
+);
+
+CREATE TABLE webos_business.branch_order (
+    id uuid PRIMARY KEY,
+    ordinal bigint GENERATED ALWAYS AS IDENTITY UNIQUE,
+    business uuid NOT NULL,
+    scope uuid NOT NULL,
+    project_edition uuid NOT NULL,
+    job text NOT NULL,
+    number text,
+    title text NOT NULL,
+    accepted_by text NOT NULL REFERENCES webos_identity.subject,
+    accepted_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    UNIQUE (business,job),
+    FOREIGN KEY (business,scope,project_edition) REFERENCES webos_business.branch_edition(business,scope,id)
+);
+
+CREATE INDEX branch_order_history ON webos_business.branch_order(business,scope,ordinal);
+ALTER TABLE webos_business.branch_source ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_business.branch_edition ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_business.branch_order ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON webos_business.branch_source,webos_business.branch_edition,webos_business.branch_order FROM PUBLIC;
+
+CREATE FUNCTION webos_business.branch_can_use(p_business uuid,p_scope uuid,who text,p_app text,writing boolean)
+RETURNS boolean LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT CASE
+        WHEN p_app='accounting' THEN webos_business.allowed(p_business,p_scope,who,'bookkeep')
+                                  OR (NOT writing AND webos_business.allowed(p_business,p_scope,who,'manage'))
+        WHEN p_app IN ('property-management','field-service') THEN webos_business.allowed(p_business,p_scope,who,'manage')
+        ELSE false END
+$$;
+
+CREATE FUNCTION webos_files.branch_locations(p_app text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.actor_for('list');
+BEGIN
+    IF NOT webos_files.preview_available(p_app) THEN
+        RAISE EXCEPTION 'Branch app unavailable' USING ERRCODE='42501';
+    END IF;
+    RETURN coalesce((SELECT jsonb_agg(jsonb_build_object('business',s.business,'scope',s.id,'name',s.name,
+        'company',b.name,'canPublish',webos_business.branch_can_use(s.business,s.id,who,p_app,true))
+        ORDER BY b.name,s.name,s.id)
+        FROM webos_business.scope s JOIN webos_teams.business b ON b.id=s.business
+        WHERE s.id<>s.business AND webos_business.branch_can_use(s.business,s.id,who,p_app,false)),'[]');
+END $$;
+
+CREATE FUNCTION webos_business.branch_authorize(p_business uuid,p_scope uuid,p_app text,writing boolean) RETURNS text
+LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.actor_for(CASE WHEN writing THEN 'create' ELSE 'read' END);
+BEGIN
+    IF writing THEN
+        PERFORM pg_advisory_xact_lock(4842,hashtext(p_business::text));
+    ELSE
+        PERFORM pg_advisory_xact_lock_shared(4842,hashtext(p_business::text));
+    END IF;
+    IF p_business=p_scope OR NOT EXISTS(SELECT FROM webos_business.scope s WHERE (s.business,s.id)=(p_business,p_scope))
+        OR NOT webos_files.preview_available(p_app) OR NOT webos_business.branch_can_use(p_business,p_scope,who,p_app,writing)
+        OR (writing AND webos_credit.recovery_status(who) IS NOT NULL) THEN
+        RAISE EXCEPTION 'Branch authority required' USING ERRCODE='42501';
+    END IF;
+    RETURN who;
+END $$;
+
+CREATE FUNCTION webos_business.branch_edition_facts(e webos_business.branch_edition) RETURNS jsonb
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT jsonb_build_object('id',e.id,'edition',e.edition,'title',e.title,'signedBy',e.author,'at',e.posted_at,
+        'scope',e.scope,'sourceRevision',e.source_revision,'nativeBranch',e.native_branch,'sha256',e.digest,'bytes',e.size)
+$$;
+
+CREATE FUNCTION webos_business.branch_order_facts(o webos_business.branch_order) RETURNS jsonb
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT jsonb_build_object('id',o.id,'ordinal',o.ordinal,'scope',o.scope,'projectEdition',o.project_edition,
+        'job',o.job,'number',o.number,'title',o.title,'acceptedBy',o.accepted_by,'at',o.accepted_at)
+$$;
+
+CREATE FUNCTION webos_files.branch_editions(p_business uuid,p_scope uuid,p_app text,p_before bigint) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+BEGIN
+    PERFORM webos_business.branch_authorize(p_business,p_scope,p_app,false);
+    RETURN coalesce((SELECT jsonb_agg(webos_business.branch_edition_facts(page.entry) ORDER BY page.edition DESC)
+        FROM (SELECT e AS entry,e.edition FROM webos_business.branch_edition e
+               WHERE (e.business,e.scope,e.app)=(p_business,p_scope,p_app) AND (p_before IS NULL OR e.edition<p_before)
+               ORDER BY e.edition DESC LIMIT 50) page),'[]');
+END $$;
+
+CREATE FUNCTION webos_files.branch_orders(p_business uuid,p_scope uuid,p_before bigint) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+BEGIN
+    PERFORM webos_business.branch_authorize(p_business,p_scope,'field-service',false);
+    RETURN coalesce((SELECT jsonb_agg(webos_business.branch_order_facts(page.entry) ORDER BY page.ordinal DESC)
+        FROM (SELECT o AS entry,o.ordinal FROM webos_business.branch_order o WHERE (o.business,o.scope)=(p_business,p_scope)
+                AND (p_before IS NULL OR o.ordinal<p_before) ORDER BY o.ordinal DESC LIMIT 50) page),'[]');
+END $$;
+
+-- Field Service has independent branch documents inside a native project.
+-- Share only the selected branch and its own attachments across the boundary.
+CREATE FUNCTION webos_business.branch_field_document(source jsonb,p_native text) RETURNS jsonb
+LANGUAGE plpgsql IMMUTABLE SET search_path=pg_catalog AS $$
+DECLARE selected jsonb;
+BEGIN
+    IF (coalesce(source#>>'{branch,id}','root')=p_native) THEN
+        RETURN source-'branches';
+    END IF;
+    SELECT element INTO selected FROM jsonb_array_elements(coalesce(source->'branches','[]')) element
+      WHERE element#>>'{branch,id}'=p_native;
+    IF NOT FOUND THEN RAISE EXCEPTION 'Choose a branch in the saved Field Service project' USING ERRCODE='22023'; END IF;
+    RETURN (source-ARRAY['branch','branches','backup','files']) || (selected->'document') ||
+        jsonb_build_object('branch',selected->'branch');
+END $$;
+
+CREATE FUNCTION webos_files.publish_branch(p_business uuid,p_scope uuid,p_app text,p_id uuid,p_item uuid,
+    p_revision text,p_native text,p_previous uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_business.branch_authorize(p_business,p_scope,p_app,true);
+    stored webos_business.branch_edition; prior webos_business.branch_edition;
+    source record; doc jsonb; payload bytea; checksum text;
+BEGIN
+    IF p_id IS NULL OR p_item IS NULL OR p_revision IS NULL OR
+        (p_app='field-service' AND (p_native ~ '^[A-Za-z0-9_-]{1,64}$') IS NOT TRUE) OR
+        (p_app<>'field-service' AND p_native IS DISTINCT FROM '') THEN
+        RAISE EXCEPTION 'Choose a verified saved project and branch' USING ERRCODE='22023';
+    END IF;
+    SELECT * INTO stored FROM webos_business.branch_edition WHERE id=p_id;
+    IF FOUND THEN
+        IF (stored.business,stored.scope,stored.app,stored.author,stored.item,stored.source_revision,stored.native_branch,stored.previous)
+            IS DISTINCT FROM (p_business,p_scope,p_app,who,p_item,p_revision,p_native,p_previous) THEN
+            RAISE EXCEPTION 'This publication reference already belongs to another project' USING ERRCODE='WF409';
+        END IF;
+        RETURN webos_business.branch_edition_facts(stored);
+    END IF;
+    SELECT * INTO prior FROM webos_business.branch_edition e WHERE (e.business,e.scope,e.app)=(p_business,p_scope,p_app)
+        ORDER BY e.edition DESC LIMIT 1;
+    IF prior.id IS DISTINCT FROM p_previous THEN
+        RAISE EXCEPTION 'The branch has a newer publication' USING ERRCODE='WF409';
+    END IF;
+
+    SELECT * INTO STRICT source FROM webos_files.open_app_project(p_app||'/1-json-1',p_item,p_revision);
+    payload:=source.body;
+    IF p_app='field-service' THEN
+        doc:=convert_from(payload,'UTF8')::jsonb;
+        payload:=convert_to(webos_business.branch_field_document(doc,p_native)::text,'UTF8');
+    END IF;
+    checksum:=encode(sha256(payload),'hex');
+    INSERT INTO webos_business.branch_source VALUES(who,p_item,p_native,p_business,p_scope) ON CONFLICT DO NOTHING;
+    IF NOT EXISTS (SELECT FROM webos_business.branch_source r
+        WHERE (r.author,r.item,r.native_branch,r.business,r.scope)=(who,p_item,p_native,p_business,p_scope)) THEN
+        RAISE EXCEPTION 'This saved project already belongs to another branch' USING ERRCODE='WF409';
+    END IF;
+
+    INSERT INTO webos_files.content(bytes) VALUES(payload) ON CONFLICT DO NOTHING;
+    INSERT INTO webos_business.branch_edition(id,business,scope,app,edition,author,item,source_revision,native_branch,
+        title,digest,size,previous) VALUES(p_id,p_business,p_scope,p_app,coalesce(prior.edition,0)+1,who,p_item,
+        p_revision,p_native,source.title,checksum,octet_length(payload),p_previous) RETURNING * INTO stored;
+    RETURN webos_business.branch_edition_facts(stored);
+END $$;
+
+CREATE FUNCTION webos_files.read_branch_edition(p_business uuid,p_scope uuid,p_app text,p_id uuid)
+RETURNS TABLE(receipt jsonb,body bytea) LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+BEGIN
+    PERFORM webos_business.branch_authorize(p_business,p_scope,p_app,false);
+    RETURN QUERY SELECT webos_business.branch_edition_facts(e),c.bytes FROM webos_business.branch_edition e
+        JOIN webos_files.content c USING(digest) WHERE (e.business,e.scope,e.app,e.id)=(p_business,p_scope,p_app,p_id);
+    IF NOT FOUND THEN RAISE EXCEPTION 'Branch edition unavailable' USING ERRCODE='WF404'; END IF;
+END $$;
+
+CREATE FUNCTION webos_files.accept_branch_order(p_business uuid,p_scope uuid,p_ref uuid,p_edition uuid,p_job text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_business.branch_authorize(p_business,p_scope,'field-service',true);
+    saved webos_business.branch_order; current_edition webos_business.branch_edition; job_details jsonb;
+BEGIN
+    IF p_ref IS NULL OR p_edition IS NULL OR (p_job ~ '^[A-Za-z0-9_-]{1,64}$') IS NOT TRUE THEN
+        RAISE EXCEPTION 'Choose an order from the saved Field Service branch' USING ERRCODE='22023';
+    END IF;
+    SELECT * INTO saved FROM webos_business.branch_order WHERE id=p_ref;
+    IF FOUND THEN
+        IF (saved.business,saved.scope,saved.project_edition,saved.job,saved.accepted_by)
+            IS DISTINCT FROM (p_business,p_scope,p_edition,p_job,who) THEN
+            RAISE EXCEPTION 'The order reference already belongs to a different action' USING ERRCODE='WF409';
+        END IF;
+        RETURN webos_business.branch_order_facts(saved);
+    END IF;
+    SELECT * INTO current_edition FROM webos_business.branch_edition e
+        WHERE (e.business,e.scope,e.app)=(p_business,p_scope,'field-service') ORDER BY e.edition DESC LIMIT 1;
+    IF current_edition.id IS DISTINCT FROM p_edition THEN
+        RAISE EXCEPTION 'Reopen the latest Field Service branch project' USING ERRCODE='WF409';
+    END IF;
+    SELECT element INTO job_details FROM webos_files.content c CROSS JOIN LATERAL
+        jsonb_array_elements(convert_from(c.bytes,'UTF8')::jsonb#>'{backup,collections,jobs}') element
+        WHERE c.digest=current_edition.digest AND element->>'id'=p_job AND element->'archived' IS DISTINCT FROM 'true'::jsonb;
+    IF NOT FOUND THEN RAISE EXCEPTION 'Order unavailable in this branch' USING ERRCODE='WF404'; END IF;
+    INSERT INTO webos_business.branch_order(id,business,scope,project_edition,job,number,title,accepted_by)
+        VALUES(p_ref,p_business,p_scope,p_edition,p_job,job_details->>'number',
+            coalesce(nullif(job_details->>'title',''),'Untitled order'),who)
+        RETURNING * INTO saved;
+    RETURN webos_business.branch_order_facts(saved);
+END $$;
+
+REVOKE ALL ON FUNCTION webos_business.branch_can_use(uuid,uuid,text,text,boolean),webos_files.branch_locations(text),
+    webos_business.branch_authorize(uuid,uuid,text,boolean),webos_business.branch_edition_facts(webos_business.branch_edition),
+    webos_business.branch_order_facts(webos_business.branch_order),webos_files.branch_editions(uuid,uuid,text,bigint),
+    webos_files.branch_orders(uuid,uuid,bigint),webos_business.branch_field_document(jsonb,text),
+    webos_files.publish_branch(uuid,uuid,text,uuid,uuid,text,text,uuid),webos_files.read_branch_edition(uuid,uuid,text,uuid),
+    webos_files.accept_branch_order(uuid,uuid,uuid,uuid,text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION webos_files.branch_locations(text),webos_files.branch_editions(uuid,uuid,text,bigint),
+    webos_files.branch_orders(uuid,uuid,bigint),webos_files.publish_branch(uuid,uuid,text,uuid,uuid,text,text,uuid),
+    webos_files.read_branch_edition(uuid,uuid,text,uuid),webos_files.accept_branch_order(uuid,uuid,uuid,uuid,text)
+    TO :"files_role";
+
+COMMIT;
