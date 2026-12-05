@@ -1,5 +1,110 @@
 BEGIN;
 
+ALTER TABLE webos_business.service_sponsorship
+    ADD COLUMN outside_mail boolean NOT NULL DEFAULT FALSE,
+    DROP CONSTRAINT service_sponsorship_check2,
+    ADD CONSTRAINT sponsorship_covers_a_service CHECK (renewal OR opening_business IS NOT NULL OR outside_mail);
+ALTER TABLE webos_business.sponsored_charge
+    DROP CONSTRAINT sponsored_charge_service_check,
+    ADD CONSTRAINT sponsored_charge_service_check CHECK (service IN ('renewal','opening-statement','outside-mail'));
+
+CREATE OR REPLACE FUNCTION webos_business.sponsorships(person text,sid uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_business.session_actor(person,sid);
+BEGIN
+    RETURN jsonb_build_object(
+        'outsideMailSponsorship',true,
+        'renewalSponsor',(SELECT sponsorship FROM webos_business.renewal_sponsor WHERE beneficiary=who),
+        'agreements',coalesce((SELECT jsonb_agg(jsonb_build_object(
+            'id',s.id,'forMe',s.beneficiary=who,'payer',s.payer_name,'payerSubject',s.payer,
+            'beneficiary',s.beneficiary_name,'signer',a.username,'renewal',s.renewal,'outsideMail',s.outside_mail,
+            'openingBusiness',s.opening_business,'openingBusinessName',b.name,
+            'cap',s.cap::text,'spent',webos_business.sponsorship_spent(s.id)::text,
+            'offeredAt',s.offered_at,'expiresAt',s.expires_at,'canSelect',webos_business.sponsor_active(s),
+            'canCoverRenewal',s.renewal AND webos_business.sponsor_can_charge(s,200),
+            'state',CASE WHEN s.ended_at IS NOT NULL THEN 'ended' WHEN s.expires_at<=statement_timestamp() THEN 'expired'
+                         WHEN s.accepted_at IS NULL THEN 'offered' WHEN webos_business.sponsor_active(s) THEN 'accepted'
+                         ELSE 'paused' END)
+            ORDER BY s.offered_at DESC,s.id)
+            FROM webos_business.service_sponsorship s LEFT JOIN webos_identity.account a ON a.subject=s.signer
+            LEFT JOIN webos_teams.business b ON b.id=s.opening_business
+            WHERE s.beneficiary=who OR (s.payer_business IS NULL AND s.signer=who)
+              OR (s.payer_business IS NOT NULL AND webos_business.can_authorize_sponsorship(who,s.payer_business))), '[]'::jsonb));
+END $$;
+
+CREATE OR REPLACE FUNCTION webos_business.change_sponsorship(person text,sid uuid,ref uuid,details jsonb) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_business.session_actor(person,sid); action text:=details->>'action';
+    sponsor webos_business.service_sponsorship%ROWTYPE; prior jsonb; target text; payer_company uuid;
+    job uuid; renewal boolean; outside_mail boolean; payer_label text; deadline timestamptz;
+BEGIN
+    IF ref IS NULL OR jsonb_typeof(details) IS DISTINCT FROM 'object' THEN
+        RAISE EXCEPTION 'A sponsorship action and reference are required.' USING ERRCODE='WB422';
+    END IF;
+    PERFORM pg_advisory_xact_lock(4833,1);
+    SELECT c.request INTO prior FROM webos_business.sponsorship_command c WHERE c.actor=who AND c.reference=ref;
+    IF FOUND THEN
+        IF prior IS DISTINCT FROM details THEN
+            RAISE EXCEPTION 'This reference belongs to a different sponsorship action.' USING ERRCODE='WB409';
+        END IF;
+        RETURN jsonb_build_object('reference',ref,'action',action);
+    END IF;
+    IF action='offer' THEN
+        IF webos_credit.recovery_status(who) IS NOT NULL THEN
+            RAISE EXCEPTION 'Renew your account before offering sponsorship.' USING ERRCODE='42501';
+        END IF;
+        SELECT a.subject INTO target FROM webos_identity.account a WHERE a.username=details->>'beneficiary' AND NOT a.disabled;
+        IF target IS NULL OR target=who THEN
+            RAISE EXCEPTION 'Choose another registered person.' USING ERRCODE='WB422';
+        END IF;
+        payer_company=(details->>'payerBusiness')::uuid;
+        job=(details->>'openingBusiness')::uuid;
+        renewal=(details->>'renewal')::boolean;
+        outside_mail=coalesce((details->>'outsideMail')::boolean,FALSE);
+        deadline=(details->>'expiresAt')::timestamptz;
+        IF deadline IS NULL OR NOT isfinite(deadline) OR deadline<=statement_timestamp()
+            OR renewal IS NULL OR (NOT renewal AND job IS NULL AND NOT outside_mail) THEN
+            RAISE EXCEPTION 'Choose covered services and a future expiration.' USING ERRCODE='WB422';
+        END IF;
+        IF NOT webos_business.can_authorize_sponsorship(who,payer_company)
+            OR (job IS NOT NULL AND (NOT webos_business.participates(job,who) OR NOT webos_business.allowed(job,job,target,'bookkeep'))) THEN
+            RAISE EXCEPTION 'Authority is required for the selected payer and business service.' USING ERRCODE='42501';
+        END IF;
+        SELECT coalesce((SELECT b.name FROM webos_teams.business b WHERE b.id=payer_company),a.username)
+            INTO STRICT payer_label FROM webos_identity.account a WHERE a.subject=who;
+        INSERT INTO webos_business.service_sponsorship(id,payer,beneficiary,signer,payer_business,payer_name,
+            beneficiary_name,renewal,opening_business,cap,expires_at,outside_mail)
+        VALUES(ref,coalesce('party:'||payer_company::text,who),target,who,payer_company,payer_label,
+            details->>'beneficiary',renewal,job,(details->>'cap')::bigint,deadline,outside_mail);
+    ELSIF action='self-pay' THEN
+        DELETE FROM webos_business.renewal_sponsor WHERE beneficiary=who;
+    ELSIF action IN ('accept','select','end') THEN
+        SELECT * INTO sponsor FROM webos_business.service_sponsorship s WHERE s.id=(details->>'agreement')::uuid
+            AND (s.beneficiary=who OR (action='end' AND (s.payer=who OR
+                (s.payer_business IS NOT NULL AND webos_business.can_authorize_sponsorship(who,s.payer_business)))));
+        IF NOT FOUND THEN RAISE EXCEPTION 'This sponsorship is unavailable.' USING ERRCODE='42501'; END IF;
+        IF action='accept' THEN
+            IF sponsor.ended_at IS NOT NULL OR sponsor.expires_at<=statement_timestamp() THEN
+                RAISE EXCEPTION 'This sponsorship offer has ended.' USING ERRCODE='WB409';
+            END IF;
+            UPDATE webos_business.service_sponsorship SET accepted_at=coalesce(accepted_at,statement_timestamp()) WHERE id=sponsor.id;
+        ELSIF action='select' THEN
+            IF NOT sponsor.renewal OR NOT webos_business.sponsor_active(sponsor) THEN
+                RAISE EXCEPTION 'Accept a current renewal sponsorship before selecting it.' USING ERRCODE='WB409';
+            END IF;
+            INSERT INTO webos_business.renewal_sponsor VALUES(who,sponsor.id)
+                ON CONFLICT (beneficiary) DO UPDATE SET sponsorship=EXCLUDED.sponsorship;
+        ELSE
+            UPDATE webos_business.service_sponsorship SET ended_at=statement_timestamp(),ended_by=who
+                WHERE id=sponsor.id AND ended_at IS NULL;
+        END IF;
+    ELSE
+        RAISE EXCEPTION 'Choose a supported sponsorship action.' USING ERRCODE='WB422';
+    END IF;
+    INSERT INTO webos_business.sponsorship_command VALUES(who,ref,details);
+    RETURN jsonb_build_object('reference',ref,'action',action);
+END $$;
+
 CREATE TABLE webos_mail.source_upload (
     tag text PRIMARY KEY CHECK (tag ~ '^[A-Za-z0-9_-]{32}$'),
     message_key text NOT NULL CHECK (message_key ~ '^[0-9a-f]{64}$'),
@@ -26,6 +131,7 @@ CREATE TABLE webos_mail.delivery_batch (
     reference uuid NOT NULL,
     payer text NOT NULL REFERENCES webos_identity.subject,
     workspace uuid REFERENCES webos_business.workspace,
+    sponsorship uuid REFERENCES webos_business.service_sponsorship,
     direction text NOT NULL CHECK (direction IN ('outbound','inbound')),
     message_digest text NOT NULL CHECK (message_digest ~ '^[0-9a-f]{64}$'),
     -- The gateway supplies opaque recipient keys, never message or address text.
@@ -41,8 +147,8 @@ CREATE TABLE webos_mail.delivery_batch (
     response jsonb CHECK (response IS NULL OR (jsonb_typeof(response)='object' AND octet_length(response::text)<=262144)),
     UNIQUE (actor,direction,reference),
     CHECK ((queue_reference IS NULL)=(queued_recipients IS NULL)),
-    CHECK (payer=coalesce('party:'||workspace::text,actor)),
-    CHECK (direction='outbound' OR workspace IS NULL)
+    CHECK (sponsorship IS NOT NULL OR payer=coalesce('party:'||workspace::text,actor)),
+    CHECK ((direction='inbound' AND workspace IS NULL) OR (direction='outbound' AND sponsorship IS NULL))
 );
 CREATE TABLE webos_mail.billable_delivery (
     batch uuid REFERENCES webos_mail.delivery_batch,
@@ -73,6 +179,7 @@ CREATE TABLE webos_mail.relay_observation (
 CREATE TABLE webos_mail.inbound_spending (
     subject text PRIMARY KEY REFERENCES webos_identity.subject,
     daily_cap integer NOT NULL CHECK (daily_cap>=0),
+    sponsorship uuid REFERENCES webos_business.service_sponsorship,
     changed_at timestamptz NOT NULL DEFAULT statement_timestamp()
 );
 CREATE TABLE webos_mail.inbound_queue_hold (
@@ -127,12 +234,29 @@ $$;
 CREATE FUNCTION webos_mail.reserve_destinations(b webos_mail.delivery_batch) RETURNS jsonb
 LANGUAGE plpgsql SET search_path=pg_catalog AS $$
 DECLARE route jsonb; charge webos_mail.billable_delivery%ROWTYPE;
+    sponsor webos_business.service_sponsorship%ROWTYPE; operation_id bigint;
+    price bigint; description text;
 BEGIN
     FOR route IN SELECT value FROM jsonb_array_elements(b.routes) LOOP
         INSERT INTO webos_mail.billable_delivery(batch,recipient_key,unit,observation_key)
             VALUES(b.id,route->>'key',route->>'unit',route->>'observation') RETURNING * INTO charge;
-        PERFORM webos_ledger.reserve_charge(charge.reference,b.payer,
-            webos_mail.delivery_price(charge.unit),webos_mail.delivery_label(charge.unit));
+        price:=webos_mail.delivery_price(charge.unit);
+        description:=webos_mail.delivery_label(charge.unit);
+        IF b.sponsorship IS NULL THEN
+            PERFORM webos_ledger.reserve_charge(charge.reference,b.payer,price,description);
+        ELSE
+            SELECT * INTO sponsor FROM webos_business.service_sponsorship s
+                WHERE (s.id,s.beneficiary,s.payer)=(b.sponsorship,b.actor,b.payer) AND s.outside_mail;
+            IF NOT FOUND OR charge.unit<>'inbound' OR NOT webos_business.sponsor_can_charge(sponsor,price) THEN
+                RAISE EXCEPTION 'The selected sponsor cannot cover outside mail.' USING ERRCODE='P4803';
+            END IF;
+            INSERT INTO webos_ledger.operations(reference,subject,kind,amount,description,status,created_at)
+                VALUES(charge.reference,b.payer,'hold',price,description,'held',floor(extract(epoch FROM clock_timestamp())))
+                RETURNING seq INTO operation_id;
+            INSERT INTO webos_ledger.allocations(operation,wallet,amount)
+                VALUES(operation_id,'regular:'||b.payer,price);
+            INSERT INTO webos_business.sponsored_charge VALUES(charge.reference,b.sponsorship,'outside-mail');
+        END IF;
     END LOOP;
     RETURN webos_mail.delivery_statement(b.id);
 END $$;
@@ -299,26 +423,47 @@ LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog AS $$
     WHERE (b.actor,b.direction,b.reference)=(webos_business.session_actor(person,sid),'outbound',request_id)
 $$;
 
-CREATE FUNCTION webos_mail.set_inbound_budget(person text,sid uuid,cap integer) RETURNS integer
+CREATE FUNCTION webos_mail.set_inbound_budget(person text,sid uuid,cap integer,payer_choice jsonb DEFAULT NULL) RETURNS integer
 LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
-DECLARE who text:=webos_business.session_actor(person,sid);
+DECLARE who text:=webos_business.session_actor(person,sid); selected uuid; requested uuid;
 BEGIN
     IF cap IS NULL OR cap<0 THEN RAISE EXCEPTION 'Enter a whole daily receiving limit.' USING ERRCODE='P4801'; END IF;
     IF cap>0 AND NOT webos_mail.granted(who,'receive_external') THEN
         RAISE EXCEPTION 'Approve outside mail for this mailbox first.' USING ERRCODE='42501';
     END IF;
     PERFORM pg_advisory_xact_lock(4833,1);
-    INSERT INTO webos_mail.inbound_spending VALUES(who,cap,statement_timestamp())
-        ON CONFLICT (subject) DO UPDATE SET daily_cap=excluded.daily_cap,changed_at=excluded.changed_at;
+    SELECT i.sponsorship INTO selected FROM webos_mail.inbound_spending i WHERE i.subject=who;
+    IF payer_choice IS NOT NULL THEN
+        IF jsonb_typeof(payer_choice)<>'object' OR payer_choice-'sponsorship'<>'{}' OR NOT payer_choice?'sponsorship'
+            OR jsonb_typeof(payer_choice->'sponsorship') NOT IN ('string','null') THEN
+            RAISE EXCEPTION 'Choose who pays for outside mail.' USING ERRCODE='P4801';
+        END IF;
+        requested:=(payer_choice->>'sponsorship')::uuid;
+        IF requested IS DISTINCT FROM selected AND requested IS NOT NULL AND NOT EXISTS (
+            SELECT FROM webos_business.service_sponsorship s WHERE (s.id,s.beneficiary)=(requested,who)
+                AND s.outside_mail AND webos_business.sponsor_active(s)
+        ) THEN
+            RAISE EXCEPTION 'Select an accepted outside mail sponsorship.' USING ERRCODE='P4801';
+        END IF;
+        selected:=requested;
+    END IF;
+    INSERT INTO webos_mail.inbound_spending(subject,daily_cap,sponsorship) VALUES(who,cap,selected)
+        ON CONFLICT (subject) DO UPDATE
+            SET daily_cap=excluded.daily_cap,sponsorship=excluded.sponsorship,changed_at=statement_timestamp();
     RETURN cap;
 END $$;
 
 CREATE FUNCTION webos_mail.inbound_budget(person text,sid uuid) RETURNS jsonb
 LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path=pg_catalog AS $$
-DECLARE who text:=webos_business.session_actor(person,sid);
+DECLARE who text:=webos_business.session_actor(person,sid); budget webos_mail.inbound_spending%ROWTYPE;
 BEGIN
+    SELECT * INTO budget FROM webos_mail.inbound_spending i WHERE i.subject=who;
     RETURN jsonb_build_object('permission',webos_mail.granted(who,'receive_external'),
-        'cap',coalesce((SELECT i.daily_cap FROM webos_mail.inbound_spending i WHERE i.subject=who),0),
+        'cap',coalesce(budget.daily_cap,0),'sponsorship',budget.sponsorship,
+        'sponsors',coalesce((SELECT jsonb_agg(jsonb_build_object('id',s.id,'name',s.payer_name,
+            'canCover',webos_business.sponsor_can_charge(s,1)) ORDER BY s.payer_name,s.id)
+            FROM webos_business.service_sponsorship s
+            WHERE s.beneficiary=who AND s.outside_mail AND (s.id=budget.sponsorship OR webos_business.sponsor_active(s))), '[]'),
         'used',(SELECT count(*) FROM webos_mail.delivery_batch b JOIN webos_mail.billable_delivery d ON d.batch=b.id
             JOIN webos_ledger.operations o ON o.reference=d.reference
             WHERE (b.actor,b.direction,b.budget_day)=(who,'inbound',(statement_timestamp() AT TIME ZONE 'UTC')::date)
@@ -351,7 +496,8 @@ END $$;
 CREATE FUNCTION webos_mail.reserve_inbound(recipient text,request_id uuid,digest text,screened boolean,
     observed_key text DEFAULT NULL) RETURNS jsonb
 LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
-DECLARE b webos_mail.delivery_batch%ROWTYPE; cap integer; consumed bigint;
+DECLARE b webos_mail.delivery_batch%ROWTYPE; budget webos_mail.inbound_spending%ROWTYPE;
+    consumed bigint; paying text:=recipient;
 BEGIN
     IF screened IS DISTINCT FROM TRUE THEN RETURN NULL; END IF;
     IF request_id IS NULL OR digest IS NULL OR digest !~ '^[0-9a-f]{64}$' THEN
@@ -365,17 +511,22 @@ BEGIN
         END IF;
         RETURN webos_mail.delivery_statement(b.id);
     END IF;
-    SELECT daily_cap INTO cap FROM webos_mail.inbound_spending WHERE subject=recipient;
-    IF NOT FOUND OR cap=0 OR NOT webos_mail.granted(recipient,'receive_external')
+    SELECT * INTO budget FROM webos_mail.inbound_spending WHERE subject=recipient;
+    IF NOT FOUND OR budget.daily_cap=0 OR NOT webos_mail.granted(recipient,'receive_external')
         OR webos_credit.recovery_status(recipient) IS NOT NULL THEN RETURN NULL; END IF;
+    IF budget.sponsorship IS NOT NULL THEN
+        SELECT s.payer INTO paying FROM webos_business.service_sponsorship s
+            WHERE (s.id,s.beneficiary)=(budget.sponsorship,recipient) AND s.outside_mail;
+        IF NOT FOUND THEN RETURN NULL; END IF;
+    END IF;
     SELECT count(*) INTO consumed FROM webos_mail.delivery_batch q JOIN webos_mail.billable_delivery d ON d.batch=q.id
         JOIN webos_ledger.operations o ON o.reference=d.reference
         WHERE (q.actor,q.direction,q.budget_day)=(recipient,'inbound',(statement_timestamp() AT TIME ZONE 'UTC')::date)
           AND o.status IN ('held','posted');
-    IF consumed>=cap THEN RETURN NULL; END IF;
+    IF consumed>=budget.daily_cap THEN RETURN NULL; END IF;
     BEGIN
-        INSERT INTO webos_mail.delivery_batch(actor,reference,payer,direction,message_digest,routes)
-        VALUES(recipient,request_id,recipient,'inbound',digest,jsonb_build_array(
+        INSERT INTO webos_mail.delivery_batch(actor,reference,payer,sponsorship,direction,message_digest,routes)
+        VALUES(recipient,request_id,paying,budget.sponsorship,'inbound',digest,jsonb_build_array(
             jsonb_build_object('key',digest,'unit','inbound','observation',observed_key)))
         RETURNING * INTO b;
         RETURN webos_mail.reserve_destinations(b);
@@ -504,11 +655,12 @@ CREATE FUNCTION webos_ledger.receipt(o webos_ledger.operations) RETURNS jsonb
 LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
     SELECT webos_ledger.receipt_with_sponsorships(o)
         ||coalesce((SELECT jsonb_build_object('mailJob',b.reference,'mailUnit',d.unit,'mailOutcome',d.outcome,
-            'servicePayer',b.payer,'authorizedBy',b.actor,'mailFunding',
+            'servicePayer',b.payer,'authorizedBy',coalesce(s.signer,b.actor),'mailFunding',
                 (SELECT jsonb_object_agg(w.bucket,a.amount::text) FROM webos_ledger.allocations a
                     JOIN webos_ledger.wallet w ON w.id=a.wallet WHERE a.operation=charge.seq))
             FROM webos_mail.billable_delivery d JOIN webos_mail.delivery_batch b ON b.id=d.batch
             JOIN webos_ledger.operations charge ON charge.reference=d.reference
+            LEFT JOIN webos_business.service_sponsorship s ON s.id=b.sponsorship
             WHERE d.reference=coalesce(o.related,o.reference)),'{}'::jsonb)
 $$;
 
@@ -523,7 +675,7 @@ REVOKE ALL ON FUNCTION webos_mail.delivery_price(text),webos_mail.delivery_label
     webos_mail.reserve_outbound(text,uuid,uuid,text,uuid,jsonb,bigint,jsonb,text),
     webos_mail.bind_submission_queue(text,text,text,text[]),webos_mail.finish_queued_delivery(text,text,text,text),
     webos_mail.outbound_statement(text,uuid,uuid),
-    webos_mail.set_inbound_budget(text,uuid,integer),webos_mail.inbound_budget(text,uuid),
+    webos_mail.set_inbound_budget(text,uuid,integer,jsonb),webos_mail.inbound_budget(text,uuid),
     webos_mail.reserve_inbound(text,uuid,text,boolean,text),webos_mail.admit_inbound(text,jsonb),
     webos_mail.claim_dispatch(uuid),webos_mail.record_submission(uuid,text,jsonb),
     webos_mail.finish_delivery(uuid,text,text,text),webos_ledger.receipt(webos_ledger.operations) FROM PUBLIC;
@@ -531,7 +683,7 @@ GRANT EXECUTE ON FUNCTION webos_mail.record_source_upload(text,uuid,text,text,te
     webos_mail.record_source_draft(text,uuid,text,text,text),webos_mail.outbound_source(text,uuid,text,text,text),
     webos_mail.outbound_funding(text,uuid,uuid,bigint),webos_mail.outbound_payers(text,uuid),
     webos_mail.reserve_outbound(text,uuid,uuid,text,uuid,jsonb,bigint,jsonb,text),
-    webos_mail.outbound_statement(text,uuid,uuid),webos_mail.set_inbound_budget(text,uuid,integer),
+    webos_mail.outbound_statement(text,uuid,uuid),webos_mail.set_inbound_budget(text,uuid,integer,jsonb),
     webos_mail.inbound_budget(text,uuid) TO :"mail_role";
 GRANT USAGE ON SCHEMA webos_mail TO :"mail_role", :"mail_worker_role";
 GRANT EXECUTE ON FUNCTION webos_mail.reserve_inbound(text,uuid,text,boolean,text),
