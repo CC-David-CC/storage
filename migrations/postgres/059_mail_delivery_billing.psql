@@ -62,7 +62,7 @@ CREATE TABLE webos_mail.relay_observation (
     batch uuid,
     recipient_key text,
     evidence text,
-    outcome text NOT NULL CHECK (outcome IN ('relay-accepted','relay-rejected','bounce')),
+    outcome text NOT NULL CHECK (outcome IN ('relay-accepted','relay-rejected','recipient-server-accepted','bounce')),
     observed_at timestamptz NOT NULL DEFAULT statement_timestamp(),
     PRIMARY KEY(batch,recipient_key,evidence),
     FOREIGN KEY(batch,recipient_key) REFERENCES webos_mail.billable_delivery
@@ -78,6 +78,14 @@ LANGUAGE sql IMMUTABLE STRICT SET search_path=pg_catalog AS $$
                      WHEN 'local' THEN 'Local mail delivery' END
 $$;
 
+CREATE FUNCTION webos_mail.relay_result(batch_id uuid,target text) RETURNS text
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT r.outcome FROM webos_mail.relay_observation r
+    WHERE (r.batch,r.recipient_key)=(batch_id,target)
+    ORDER BY (r.outcome='bounce') DESC,(r.outcome='recipient-server-accepted') DESC,
+             r.observed_at DESC,r.evidence DESC LIMIT 1
+$$;
+
 CREATE FUNCTION webos_mail.delivery_statement(batch_id uuid) RETURNS jsonb
 LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
     SELECT jsonb_build_object('id',b.id,'reference',b.reference,
@@ -89,9 +97,7 @@ LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
         'released',coalesce(sum(o.amount) FILTER (WHERE o.status='released'),0)::text,
         'deliveries',jsonb_agg(jsonb_build_object('key',d.recipient_key,'unit',d.unit,
             'price',o.amount::text,'status',o.status,'outcome',d.outcome,'reference',d.reference,
-            'relayResult',(SELECT r.outcome FROM webos_mail.relay_observation r
-                WHERE (r.batch,r.recipient_key)=(d.batch,d.recipient_key)
-                ORDER BY r.observed_at DESC,r.evidence DESC LIMIT 1))
+            'relayResult',webos_mail.relay_result(d.batch,d.recipient_key))
             ORDER BY d.recipient_key))
     FROM webos_mail.delivery_batch b JOIN webos_mail.billable_delivery d ON d.batch=b.id
     JOIN webos_ledger.operations o ON o.reference=d.reference WHERE b.id=batch_id GROUP BY b.id
@@ -348,10 +354,10 @@ BEGIN
     SELECT * INTO b FROM webos_mail.delivery_batch WHERE id=batch_id;
     SELECT * INTO d FROM webos_mail.billable_delivery WHERE (batch,recipient_key)=(batch_id,target);
     IF NOT FOUND OR (observation IN ('rejected-before-relay','local-delivery','relay-accepted','relay-rejected',
-        'relay-attempted','bounce')) IS NOT TRUE
+        'relay-attempted','recipient-server-accepted','bounce')) IS NOT TRUE
         OR (observation<>'rejected-before-relay' AND (d.unit,observation) NOT IN
            (('local','local-delivery'),('relay','relay-accepted'),('relay','relay-rejected'),
-            ('relay','relay-attempted'),('relay','bounce'))) THEN
+            ('relay','relay-attempted'),('relay','recipient-server-accepted'),('relay','bounce'))) THEN
         RAISE EXCEPTION 'The observation does not identify an eligible mail delivery.' USING ERRCODE='P4801';
     END IF;
     IF d.outcome IS NOT NULL THEN
@@ -361,7 +367,7 @@ BEGIN
             RETURN webos_mail.delivery_statement(batch_id);
         END IF;
         IF d.outcome IN ('relay-attempted','relay-accepted','relay-rejected')
-            AND observation IN ('relay-accepted','relay-rejected','bounce') THEN
+            AND observation IN ('relay-accepted','relay-rejected','recipient-server-accepted','bounce') THEN
             INSERT INTO webos_mail.relay_observation(batch,recipient_key,evidence,outcome)
                 VALUES(batch_id,target,source_reference,observation) ON CONFLICT DO NOTHING;
             IF NOT EXISTS(SELECT FROM webos_mail.relay_observation r
@@ -372,7 +378,8 @@ BEGIN
         END IF;
         RAISE EXCEPTION 'This delivery already has a different final result.' USING ERRCODE='P4801';
     END IF;
-    IF observation='bounce' OR (b.direction='outbound' AND b.dispatch_at IS NULL AND observation<>'rejected-before-relay') THEN
+    IF observation IN ('recipient-server-accepted','bounce') OR
+        (b.direction='outbound' AND b.dispatch_at IS NULL AND observation<>'rejected-before-relay') THEN
         RAISE EXCEPTION 'Record the mail acceptance before recording its outcome.' USING ERRCODE='P4801';
     END IF;
     UPDATE webos_mail.billable_delivery SET outcome=observation,evidence=source_reference WHERE (batch,recipient_key)=(batch_id,target);
@@ -381,11 +388,32 @@ BEGIN
     RETURN webos_mail.delivery_statement(batch_id);
 END $$;
 
+CREATE FUNCTION webos_mail.record_provider_result(batch_id uuid,observed_key text,observation text,source_reference text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE target text; previous text;
+BEGIN
+    IF (source_reference ~ '^smtp2go:[0-9a-f]{64}$' AND observation IN ('recipient-server-accepted','bounce')) IS NOT TRUE THEN
+        RAISE EXCEPTION 'A verified relay notification is required.' USING ERRCODE='P4801';
+    END IF;
+    PERFORM pg_advisory_xact_lock(4833,1);
+    SELECT d.recipient_key,d.outcome INTO target,previous
+        FROM webos_mail.delivery_batch b JOIN webos_mail.billable_delivery d ON d.batch=b.id
+        WHERE b.id=batch_id AND b.queue_reference IS NOT NULL AND d.unit='relay'
+            AND d.observation_key=observed_key AND observed_key=ANY(b.queued_recipients);
+    IF NOT FOUND THEN RETURN NULL; END IF;
+    IF previous IS NULL THEN
+        -- A downstream result proves the paid relay accepted this recipient.
+        PERFORM webos_mail.finish_delivery(batch_id,target,'relay-accepted',source_reference||':accepted');
+    END IF;
+    RETURN webos_mail.finish_delivery(batch_id,target,observation,source_reference);
+END $$;
+
 ALTER FUNCTION webos_ledger.receipt(webos_ledger.operations) RENAME TO receipt_with_sponsorships;
 CREATE FUNCTION webos_ledger.receipt(o webos_ledger.operations) RETURNS jsonb
 LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
     SELECT webos_ledger.receipt_with_sponsorships(o)
         ||coalesce((SELECT jsonb_build_object('mailJob',b.reference,'mailUnit',d.unit,'mailOutcome',d.outcome,
+            'mailRelayResult',webos_mail.relay_result(d.batch,d.recipient_key),
             'servicePayer',b.payer,'authorizedBy',b.actor,'mailFunding',
                 (SELECT jsonb_object_agg(w.bucket,a.amount::text) FROM webos_ledger.allocations a
                     JOIN webos_ledger.wallet w ON w.id=a.wallet WHERE a.operation=charge.seq))
@@ -397,7 +425,7 @@ $$;
 REVOKE ALL ON webos_mail.source_upload,webos_mail.source_draft,webos_mail.delivery_batch,webos_mail.billable_delivery,
     webos_mail.relay_observation FROM PUBLIC;
 REVOKE ALL ON FUNCTION webos_mail.delivery_price(text),webos_mail.delivery_label(text),
-    webos_mail.delivery_statement(uuid),webos_mail.granted(text,text),
+    webos_mail.delivery_statement(uuid),webos_mail.granted(text,text),webos_mail.relay_result(uuid,text),
     webos_mail.reserve_destinations(webos_mail.delivery_batch),
     webos_mail.record_source_upload(text,uuid,text,text,text,text,text),webos_mail.record_source_draft(text,uuid,text,text,text),
     webos_mail.outbound_source(text,uuid,text,text,text),
@@ -406,7 +434,8 @@ REVOKE ALL ON FUNCTION webos_mail.delivery_price(text),webos_mail.delivery_label
     webos_mail.bind_submission_queue(text,text,text,text[]),webos_mail.finish_queued_delivery(text,text,text,text),
     webos_mail.outbound_statement(text,uuid,uuid),
     webos_mail.claim_dispatch(uuid),webos_mail.record_submission(uuid,text,jsonb),
-    webos_mail.finish_delivery(uuid,text,text,text),webos_ledger.receipt(webos_ledger.operations) FROM PUBLIC;
+    webos_mail.finish_delivery(uuid,text,text,text),webos_mail.record_provider_result(uuid,text,text,text),
+    webos_ledger.receipt(webos_ledger.operations) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION webos_mail.record_source_upload(text,uuid,text,text,text,text,text),
     webos_mail.record_source_draft(text,uuid,text,text,text),webos_mail.outbound_source(text,uuid,text,text,text),
     webos_mail.outbound_funding(text,uuid,uuid,bigint),webos_mail.outbound_payers(text,uuid),
@@ -415,6 +444,7 @@ GRANT EXECUTE ON FUNCTION webos_mail.record_source_upload(text,uuid,text,text,te
 GRANT USAGE ON SCHEMA webos_mail TO :"mail_role", :"mail_worker_role";
 GRANT EXECUTE ON FUNCTION webos_mail.claim_dispatch(uuid),
     webos_mail.record_submission(uuid,text,jsonb),webos_mail.finish_delivery(uuid,text,text,text),
-    webos_mail.bind_submission_queue(text,text,text,text[]),webos_mail.finish_queued_delivery(text,text,text,text) TO :"mail_worker_role";
+    webos_mail.bind_submission_queue(text,text,text,text[]),webos_mail.finish_queued_delivery(text,text,text,text),
+    webos_mail.record_provider_result(uuid,text,text,text) TO :"mail_worker_role";
 
 COMMIT;
