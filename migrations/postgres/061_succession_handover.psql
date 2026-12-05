@@ -1,0 +1,104 @@
+BEGIN;
+
+CREATE TABLE webos_business.succession_packet (
+    invitation uuid PRIMARY KEY REFERENCES webos_business.invitation,
+    delivery uuid NOT NULL UNIQUE REFERENCES webos_exchange.offer,
+    outgoing_name text NOT NULL,
+    incoming_name text NOT NULL,
+    manifest jsonb NOT NULL,
+    balances jsonb
+);
+ALTER TABLE webos_business.succession_packet ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON webos_business.succession_packet FROM PUBLIC;
+
+CREATE FUNCTION webos_business.succession_facts(p_target uuid) RETURNS jsonb
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT jsonb_build_object(
+        'invitation',i.id,'business',i.business,'delivery',p.delivery,
+        'outgoing',i.inviter,'outgoingName',p.outgoing_name,'incoming',i.recipient,'incomingName',p.incoming_name,
+        'offeredAt',i.offered_at,'acceptedAt',i.answered_at,'documentsAcceptedAt',a.accepted_at,
+        'manifestSHA256',p.manifest->'manifestSHA256','title',p.manifest->'label','files',p.manifest->'files',
+        'balances',p.balances)
+    FROM webos_business.succession_packet p
+    JOIN webos_business.invitation i ON i.id=p.invitation
+    LEFT JOIN webos_exchange.acceptance a ON a.offer=p.delivery
+    WHERE p.invitation=p_target
+$$;
+
+ALTER FUNCTION webos_business.change(text,uuid,uuid,uuid,jsonb) RENAME TO change_before_handover;
+CREATE FUNCTION webos_business.change(person text,sid uuid,b uuid,ref uuid,details jsonb) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE result jsonb:=webos_business.change_before_handover(person,sid,b,ref,details);
+    offered webos_business.invitation; delivery_id uuid; delivery_receipt jsonb;
+    packet webos_business.succession_packet%ROWTYPE;
+BEGIN
+    IF details->>'action'='invite' AND details->>'kind'='successor' AND details ? 'handoverDelivery' THEN
+        SELECT * INTO STRICT offered FROM webos_business.invitation i WHERE i.id=ref;
+        IF EXISTS(SELECT FROM webos_business.succession_packet p WHERE p.invitation=offered.id) THEN
+            RETURN result;
+        END IF;
+        delivery_id:=(details->>'handoverDelivery')::uuid;
+        IF NOT EXISTS(SELECT FROM webos_exchange.offer o WHERE o.id=delivery_id
+                AND (o.channel,o.sender,o.recipient)=('records',offered.inviter,offered.recipient)) THEN
+            RAISE EXCEPTION 'Choose a Records delivery you sent to this successor.' USING ERRCODE='WB422';
+        END IF;
+        delivery_receipt:=webos_exchange.receipt(delivery_id);
+        INSERT INTO webos_business.succession_packet(invitation,delivery,outgoing_name,incoming_name,manifest)
+            SELECT offered.id,delivery_id,sender.username,recipient.username,delivery_receipt
+            FROM webos_identity.account sender CROSS JOIN webos_identity.account recipient
+            WHERE (sender.subject,recipient.subject)=(offered.inviter,offered.recipient);
+    ELSIF details->>'action'='answer' AND details->'accept'='true'::jsonb THEN
+        SELECT * INTO packet FROM webos_business.succession_packet p
+            WHERE p.invitation=(details->>'invitation')::uuid AND p.balances IS NULL;
+        IF NOT FOUND THEN RETURN result; END IF;
+        IF NOT EXISTS(SELECT FROM webos_exchange.acceptance a WHERE a.offer=packet.delivery) THEN
+            RAISE EXCEPTION 'Accept the handover delivery in Records before taking ownership.' USING ERRCODE='WB409';
+        END IF;
+        UPDATE webos_business.succession_packet p SET balances=(
+            SELECT jsonb_build_object('book',w.book,'wallet',regular.id,'regular',regular.balance::text,
+                'held',regular.held::text,'available',(regular.balance-regular.held)::text,
+                'trial',coalesce(trial.balance,0)::text)
+            FROM webos_business.workspace w
+            JOIN webos_ledger.wallets regular ON (regular.subject,regular.bucket)=(w.subject,'regular')
+            LEFT JOIN webos_ledger.wallets trial ON (trial.subject,trial.bucket)=(w.subject,'trial')
+            WHERE w.business=b)
+        WHERE p.invitation=packet.invitation;
+    END IF;
+    RETURN result;
+END $$;
+
+ALTER FUNCTION webos_business.catalog(text,uuid) RENAME TO catalog_before_handover;
+CREATE FUNCTION webos_business.catalog(person text,sid uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE result jsonb:=webos_business.catalog_before_handover(person,sid);
+BEGIN
+    RETURN result || jsonb_build_object('invitations',coalesce((
+        SELECT jsonb_agg(CASE WHEN facts.handover IS NULL THEN i.entry
+            ELSE i.entry || jsonb_build_object('handover',facts.handover) END ORDER BY i.position)
+        FROM jsonb_array_elements(result->'invitations') WITH ORDINALITY i(entry,position)
+        CROSS JOIN LATERAL (SELECT webos_business.succession_facts((i.entry->>'id')::uuid) AS handover) facts
+    ),'[]'));
+END $$;
+
+ALTER FUNCTION webos_business.detail(text,uuid,uuid) RENAME TO detail_before_handover;
+CREATE FUNCTION webos_business.detail(person text,sid uuid,b uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE result jsonb:=webos_business.detail_before_handover(person,sid,b);
+BEGIN
+    RETURN result || jsonb_build_object('handoverAvailable',true,'handovers',coalesce((
+        SELECT jsonb_agg(webos_business.succession_facts(i.id) ORDER BY i.answered_at DESC,i.id)
+        FROM webos_business.invitation i JOIN webos_business.succession_packet p ON p.invitation=i.id
+        WHERE i.business=b AND i.accepted AND (result->'isOwner'='true'::jsonb OR i.recipient=person)
+    ),'[]'));
+END $$;
+
+REVOKE ALL ON FUNCTION webos_business.succession_facts(uuid),
+    webos_business.change(text,uuid,uuid,uuid,jsonb),webos_business.catalog(text,uuid),
+    webos_business.detail(text,uuid,uuid) FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION webos_business.change_before_handover(text,uuid,uuid,uuid,jsonb),
+    webos_business.catalog_before_handover(text,uuid),webos_business.detail_before_handover(text,uuid,uuid)
+    FROM :"management_role";
+GRANT EXECUTE ON FUNCTION webos_business.change(text,uuid,uuid,uuid,jsonb),
+    webos_business.catalog(text,uuid),webos_business.detail(text,uuid,uuid) TO :"management_role";
+
+COMMIT;
